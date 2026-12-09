@@ -1,0 +1,8 @@
+
+.\python\python.exe -m pip install Faker
+
+
+
+
+
+'import os; exec(open(os.path.expanduser(r"~\Desktop\fill_data.py"), encoding="utf-8").read())' | .\python\python.exe .\server\odoo-bin shell -d test19 -c "C:\Program Files\Odoo 19.0e.20260608\server\odoo.conf"
