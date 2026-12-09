@@ -125,6 +125,56 @@ INVOICE_SCHEDULE = [
 ]
 
 
+AR_FIRST_NAMES = [
+    "أحمد", "محمد", "مصطفى", "إبراهيم", "خالد", "طارق", "هشام", "وليد",
+    "سامح", "رضا", "عمر", "كريم", "محمود", "ياسر", "شريف", "نورهان",
+    "هبة", "سارة", "منى", "أسماء", "مي", "دعاء", "شيماء", "إيمان",
+]
+
+AR_FAMILY_NAMES = [
+    "شعيب", "عبد الرحمن", "السيد", "الشرقاوي", "النجار", "الحديدي",
+    "عبد العاطي", "الغزالي", "الشامي", "بدوي", "سليمان", "العشري",
+    "الطحاوي", "مرسي", "الجندي", "الفقي", "حسنين", "عبد الحميد",
+]
+
+AR_COMPANY_NAMES = [
+    "النيل", "الدلتا", "الوفاء", "الأمل", "الصفا", "الوادي", "الشرق",
+    "المروة", "البركة", "طيبة", "حورس", "سيناء", "الريف", "النخيل",
+    "الزهراء", "الوطنية",
+]
+
+AR_COMPANY_PATTERNS = [
+    "شركة %s للبذور",
+    "شركة %s للتقاوي",
+    "مؤسسة %s للتجارة",
+    "مصنع %s للبذور",
+    "شركة %s للاستثمار الزراعي",
+    "مؤسسة %s للتوريدات الزراعية",
+    "شركة %s للتعبئة والتغليف",
+]
+
+
+def arabic_person():
+    return "%s %s" % (pick(AR_FIRST_NAMES), pick(AR_FAMILY_NAMES))
+
+
+def arabic_company():
+    return pick(AR_COMPANY_PATTERNS) % pick(AR_COMPANY_NAMES)
+
+
+AR_LEAD_TOPICS = [
+    "توريد تقاوي طماطم", "تعاقد بذور خيار", "مشروع صوبة زراعية",
+    "توريد أسمدة موسم الشتاء", "تجهيز مشتل جديد", "توريد شبكات رى",
+    "برنامج مبيدات للموسم", "توسعة مساحة البطاطس", "توريد بيتموس",
+]
+
+AR_BILL_LINES = [
+    "توريد خامات تعبئة", "خدمة نقل وشحن", "صيانة خط التعبئة",
+    "أجور عمالة موسمية", "كهرباء ومياه المصنع", "توريد ملصقات طباعة",
+    "إيجار مخزن", "قطع غيار ماكينات",
+]
+
+
 def eg_address():
     return "%s، %s، %s" % (
         "%d %s" % (random.randint(3, 90), pick(EG_STREETS)),
@@ -221,7 +271,7 @@ def fill():
         log("1) عملاء...")
         for _index in range(12):
             customers |= env["res.partner"].create({
-                "name": fake.company(),
+                "name": arabic_company(),
                 "email": fake.company_email(),
                 "phone": fake.phone_number(),
                 "street": eg_address(),
@@ -269,7 +319,7 @@ def fill():
         log("3) موردين...")
         for _index in range(12):
             vendors |= env["res.partner"].create({
-                "name": fake.company(),
+                "name": arabic_company(),
                 "email": fake.company_email(),
                 "phone": fake.phone_number(),
                 "street": eg_address(),
@@ -475,7 +525,7 @@ def fill():
             for _index in range(22):
                 day = ago(random.randint(0, 85))
                 line = {
-                    "name": fake.bs(),
+                    "name": pick(AR_BILL_LINES),
                     "quantity": 1,
                     "price_unit": money(3000, 60000),
                     "tax_ids": purchase_taxes,
@@ -546,7 +596,7 @@ def fill():
             def make_leads():
                 for _index in range(45):
                     env["crm.lead"].create({
-                        "name": "فرصة بيع - %s" % fake.catch_phrase(),
+                        "name": "فرصة بيع - %s" % pick(AR_LEAD_TOPICS),
                         "type": "opportunity",
                         "partner_id": pick(customers).id,
                         "expected_revenue": money(20000, 400000),
@@ -777,14 +827,14 @@ def fill_warehouses(company):
 # --------------------------------------------------------------------------
 MRP_PRODUCTS = [
     # code, name, uom, weight, buy, manufacture, tracking, cost, price
-    ("MRP-RAW-TOM", "بذور طماطم خام - Tomato Seeds Raw", "kg", 1.0, True, False, "none", 850.0, 0.0),
-    ("MRP-RAW-CUC", "بذور خيار خام - Cucumber Seeds Raw", "kg", 1.0, True, False, "none", 1200.0, 0.0),
-    ("MRP-RAW-BAG", "كيس تغليف 100 جم - Packaging Bag", "unit", 0.01, True, False, "none", 2.5, 0.0),
-    ("MRP-RAW-BOX", "كرتونة تغليف 24 عبوة - Carton Box", "unit", 0.35, True, False, "none", 12.0, 0.0),
-    ("MRP-RAW-LBL", "ملصق طباعة - Printed Label", "unit", 0.001, True, False, "none", 0.4, 0.0),
-    ("MRP-SEMI-MIX", "خليط بذور مشتل - Seed Mix (Semi-Finished)", "kg", 1.0, False, True, "lot", 990.0, 0.0),
-    ("MRP-FIN-TOM", "عبوة بذور طماطم 100 جم - Tomato Pack 100g", "unit", 0.11, False, True, "lot", 87.9, 145.0),
-    ("MRP-FIN-MIX", "كرتونة خليط مشتل 1 كجم - Nursery Mix Box 1kg", "unit", 1.4, False, True, "lot", 1002.0, 1250.0),
+    ("MRP-RAW-TOM", "بذور طماطم خام", "kg", 1.0, True, False, "none", 850.0, 0.0),
+    ("MRP-RAW-CUC", "بذور خيار خام", "kg", 1.0, True, False, "none", 1200.0, 0.0),
+    ("MRP-RAW-BAG", "كيس تغليف 100 جم", "unit", 0.01, True, False, "none", 2.5, 0.0),
+    ("MRP-RAW-BOX", "كرتونة تغليف 24 عبوة", "unit", 0.35, True, False, "none", 12.0, 0.0),
+    ("MRP-RAW-LBL", "ملصق طباعة", "unit", 0.001, True, False, "none", 0.4, 0.0),
+    ("MRP-SEMI-MIX", "خليط بذور مشتل - نصف مصنّع", "kg", 1.0, False, True, "lot", 990.0, 0.0),
+    ("MRP-FIN-TOM", "عبوة بذور طماطم 100 جم", "unit", 0.11, False, True, "lot", 87.9, 145.0),
+    ("MRP-FIN-MIX", "كرتونة خليط مشتل 1 كجم", "unit", 1.4, False, True, "lot", 1002.0, 1250.0),
 ]
 
 MRP_BOMS = [
@@ -1151,7 +1201,7 @@ def fill_hr(company):
                 department = departments.get(department_name)
                 job = jobs.get(job_name)
                 employee = env["hr.employee"].create({
-                    "name": fake.name(),
+                    "name": arabic_person(),
                     "work_email": "emp%02d@nile-seeds.com.eg" % (index + 1),
                     "work_phone": fake.phone_number(),
                     "mobile_phone": fake.phone_number(),
