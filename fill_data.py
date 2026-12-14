@@ -1,59 +1,72 @@
 # -*- coding: utf-8 -*-
-"""Demo data for a test database on Odoo 19, Egyptian company flavour.
+"""Demo data for a test database on Odoo 19 Community, Egyptian company flavour.
 
 Run it through the Odoo shell, no imports of odoo needed:
 
-    odoo-bin shell -d test19 < fill_data.py
+    odoo-bin shell -c odoo.conf -d <db> < fill_data.py
 
-What it fills:
+The script only uses core Odoo apps. Nothing in it depends on a custom module:
+no theme, no localisation add-on of ours, no dashboard. If an app is missing on
+the database, its section is skipped with a line in the output instead of
+crashing the run.
 
-* the KPI Board data: customers, vendors, products, purchase orders, sale
-  orders, customer invoices, vendor bills, payments, stock, CRM
-  opportunities, point of sale takings and a few activities
-* manufacturing: raw materials, a semi-finished product, two finished
-  products, three BoMs (one single level, one two level), stock for the
-  components, and manufacturing orders in draft / confirmed / in progress /
-  done with lot numbers
-* HR: departments, job positions, employees with a wage on their contract
-  version, leave requests (approved and pending) and attendance for this week
-* accounting: two posted adjustment entries, so the ledger, the trial
-  balance and the P&L are not empty
-* inventory adjustments: two physical count adjustments (one up, one down)
-* a deliberate mix of invoices and bills: fully paid, partially paid, open
-* two extra warehouses with their own stock
-* real done stock documents: vendor receipts (some with lots) and customer
-  deliveries (some partially delivered), dated over the last weeks
+What it fills, in order:
 
-Everything is Egyptian on purpose: EGP, 14% VAT when the chart has it,
-Arabic names, Egyptian cities and phone numbers, prices and wages that make
-sense together.
+1.  the company itself (Egypt, EGP) and its VAT taxes (14% when the chart has it)
+2.  customers, vendors and suppliers, all Egyptian, with Arabic names
+3.  products: raw materials, packaging, semi-finished and finished goods,
+    trading goods and a service, with purchase / manufacture / sale flags,
+    costs, prices, and lot tracking on the items that need it
+4.  three warehouses with short codes, their sub-locations and barcodes
+5.  opening stock per product and location, with lots where the product is tracked
+6.  purchasing: RFQs, confirmed purchase orders, vendor receipts (one partial
+    with a backorder), vendor bills and one paid bill
+7.  manufacturing: work centres, routings, multi-level BoMs, and manufacturing
+    orders in draft / confirmed / in progress / done, with real component
+    consumption and finished goods receipt
+8.  sales: quotations, confirmed sale orders, deliveries (one partial with a
+    backorder), customer invoices and payments
+9.  the rest of the warehouse movements: internal transfers between warehouses
+    and between sub-locations, scrap, physical inventory adjustments and a
+    customer return
+10. HR: departments, job positions, employees with contract versions and wages,
+    leave requests (approved and pending) and attendance
+11. fleet: vehicle brands and models, vehicles with drivers, insurance and
+    leasing contracts, service log entries and odometer readings
+12. accounting: two manual adjustment entries so the ledger is not empty
 
-Safe to run twice: every section checks whether its own records already exist
-and skips if they do. Every risky section runs inside a savepoint, so one
-failure is rolled back on its own instead of leaving the run half done.
-A module that is not installed on the database is skipped with a log line.
+Everything is Egyptian on purpose: EGP, 14% VAT, Arabic names, Egyptian cities
+and phone numbers, prices and wages that make sense together.
+
+Safe to run twice: every section looks for its own records first and only
+creates what is missing. Every risky block runs inside a savepoint, so one
+failure is rolled back on its own instead of leaving the run half done. The
+script commits at the end - the Odoo shell rolls back on exit otherwise.
+
+Nothing here touches a live database: point it at a test database only.
 """
 
 import random
 from datetime import date, datetime, timedelta
 
-from faker import Faker
-
-fake = Faker("ar_EG")
-RANDOM_SEED = 20261207
-MARK = "KPIDEMO"
-MRP_MARK = "MRPDEMO"
-HR_MARK = "HRDEMO"
-ACC_MARK = "ACCDEMO"
-INV_MARK = "INVDEMO"
-STK_MARK = "STKDOC"
 TODAY = date.today()
+random.seed(20261214)
 
-# quantities that were put in stock without a stock move (opening balances),
-# kept so the end-of-run reconciliation can add them back
-OPENING_STOCK = {}
+# markers used to recognise our own records on a second run
+CUST_REF = "DEMO-CUST"
+VEND_REF = "DEMO-VEND"
+PO_MARK = "DEMO-PO"
+SO_MARK = "DEMO-SO"
+MO_MARK = "DEMO-MO"
+INT_MARK = "DEMO-INT"
+SCRAP_MARK = "DEMO-SCRAP"
+RET_MARK = "DEMO-RET"
+ACC_MARK = "DEMO-ACC"
+BOM_MARK = "DEMO-BOM"
+FLEET_MARK = "DEMO-FLEET"
 
-random.seed(RANDOM_SEED)
+SKIPPED = []
+STATS = {}
 
 
 # --------------------------------------------------------------------------
@@ -63,12 +76,17 @@ def log(message):
     print(message)
 
 
+def skipped(message):
+    SKIPPED.append(message)
+    log("   - اتخطى: %s" % message)
+
+
 def ago(days):
     return TODAY - timedelta(days=days)
 
 
-def when(day, hour=10):
-    return datetime(day.year, day.month, day.day, hour, 0, 0)
+def when(day, hour=10, minute=0):
+    return datetime(day.year, day.month, day.day, hour, minute, 0)
 
 
 def attempt(label, callback, default=None):
@@ -77,7 +95,7 @@ def attempt(label, callback, default=None):
         with env.cr.savepoint():
             return callback()
     except Exception as error:  # noqa: BLE001 - demo script, never die halfway
-        log("   ! تم تخطي %s (%s)" % (label, error))
+        log("   ! %s اتخطى (%s)" % (label, error))
         return default
 
 
@@ -89,136 +107,181 @@ def pick(sequence):
     return random.choice(list(sequence))
 
 
+def has(model):
+    return model in env
+
+
+def find(model, domain, limit=1):
+    if not has(model):
+        return None
+    return env[model].search(domain, limit=limit)
+
+
+def field_ok(model, name):
+    return model in env and name in env[model]._fields
+
+
+def only_fields(model, values):
+    """Drop values for fields that a module we do not have would have added."""
+    if model not in env:
+        return values
+    fields = env[model]._fields
+    return {key: value for key, value in values.items() if key in fields}
+
+
+def create(model, values):
+    return env[model].create(only_fields(model, values))
+
+
+def already_done(key):
+    """A one-shot marker for sections that leave no natural key behind."""
+    if "ir.config_parameter" not in env:
+        return False
+    return bool(env["ir.config_parameter"].sudo().get_param("fill_data.%s" % key))
+
+
+def mark_done(key):
+    if "ir.config_parameter" in env:
+        env["ir.config_parameter"].sudo().set_param("fill_data.%s" % key, str(TODAY))
+
+
+def need(*models):
+    """True when every model in the list is installed on this database."""
+    missing = [model for model in models if model not in env]
+    if missing:
+        skipped("محتاج موديول %s" % ", ".join(missing))
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# Egyptian data pools
+# --------------------------------------------------------------------------
 EG_CITIES = [
     "القاهرة", "الجيزة", "طنطا", "المنصورة", "الإسكندرية", "الزقازيق",
     "بنها", "دمياط", "الفيوم", "سوهاج", "المنيا", "أسيوط", "كفر الشيخ",
+    "شبرا الخيمة", "المحلة الكبرى", "دمنهور",
 ]
 
 EG_STREETS = [
     "شارع الجيش", "شارع البحر", "شارع سعد زغلول", "شارع الجمهورية",
     "شارع المديرية", "شارع النيل", "شارع بورسعيد", "شارع التحرير",
+    "شارع الجلاء", "شارع أحمد ماهر",
 ]
 
-SALE_PRODUCTS = [
-    ("بذور طماطم هجين 10 جم", 240.0, 340.0),
-    ("بذور خيار هجين 50 جم", 420.0, 560.0),
-    ("بذور كوسة هجين 100 جم", 180.0, 240.0),
-    ("تقاوي بطاطس معتمدة 1 كجم", 950.0, 1250.0),
-    ("سماد نترات كالسيوم 25 كجم", 780.0, 980.0),
-    ("سماد ورقى متوازن 1 لتر", 260.0, 350.0),
-    ("مبيد حشري 1 لتر", 640.0, 820.0),
-    ("بيتموس مشتل 50 لتر", 320.0, 430.0),
-    ("شبكة صوبة زراعية 100 متر", 1450.0, 1800.0),
-    ("خرطوم رى بالتنقيط 400 متر", 1100.0, 1400.0),
+AR_FIRST = [
+    ("أحمد", "ahmed"), ("محمد", "mohamed"), ("مصطفى", "mostafa"),
+    ("إبراهيم", "ibrahim"), ("خالد", "khaled"), ("طارق", "tarek"),
+    ("هشام", "hesham"), ("وليد", "walid"), ("سامح", "sameh"),
+    ("رضا", "reda"), ("عمر", "omar"), ("كريم", "karim"),
+    ("محمود", "mahmoud"), ("شريف", "sherif"), ("نورهان", "nourhan"),
+    ("هبة", "heba"), ("سارة", "sara"), ("منى", "mona"),
+    ("أسماء", "asmaa"), ("مي", "mai"), ("دعاء", "doaa"),
+    ("شيماء", "shaimaa"), ("إيمان", "eman"), ("يوسف", "youssef"),
 ]
 
-# Invoices by how many days back they are dated. Deliberately heavier in the
-# recent weeks so Today / Week / Month all have figures, with a tail older
-# than 90 days so the 90+ aging bucket fills too. No payment terms are set,
-# so the due date equals the invoice date and "days back" is "days overdue".
-INVOICE_SCHEDULE = [
-    (0, 3), (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2),
-    (8, 2), (10, 2), (12, 2), (14, 2), (17, 2), (20, 2), (23, 2), (26, 2),
-    (29, 2), (33, 2), (37, 2), (42, 2), (47, 2), (52, 2), (57, 2),
-    (63, 2), (70, 2), (78, 2), (86, 2),
-    (96, 1), (108, 1), (122, 1), (140, 1), (158, 1),
-]
-
-
-AR_FIRST_NAMES = [
-    "أحمد", "محمد", "مصطفى", "إبراهيم", "خالد", "طارق", "هشام", "وليد",
-    "سامح", "رضا", "عمر", "كريم", "محمود", "ياسر", "شريف", "نورهان",
-    "هبة", "سارة", "منى", "أسماء", "مي", "دعاء", "شيماء", "إيمان",
-]
-
-AR_FAMILY_NAMES = [
-    "شعيب", "عبد الرحمن", "السيد", "الشرقاوي", "النجار", "الحديدي",
-    "عبد العاطي", "الغزالي", "الشامي", "بدوي", "سليمان", "العشري",
-    "الطحاوي", "مرسي", "الجندي", "الفقي", "حسنين", "عبد الحميد",
+AR_FAMILY = [
+    ("شعيب", "shoaib"), ("عبد الرحمن", "abdelrahman"), ("السيد", "elsayed"),
+    ("الشرقاوي", "elsharkawy"), ("النجار", "elnaggar"), ("الحديدي", "elhadidy"),
+    ("عبد العاطي", "abdelaty"), ("الغزالي", "elghazaly"), ("الشامي", "elshamy"),
+    ("بدوي", "badawy"), ("سليمان", "soliman"), ("العشري", "elashry"),
+    ("الطحاوي", "eltahawy"), ("مرسي", "morsy"), ("الجندي", "elgendy"),
+    ("الفقي", "elfeky"), ("حسنين", "hassanin"), ("عبد الحميد", "abdelhamid"),
 ]
 
 AR_COMPANY_NAMES = [
     "النيل", "الدلتا", "الوفاء", "الأمل", "الصفا", "الوادي", "الشرق",
     "المروة", "البركة", "طيبة", "حورس", "سيناء", "الريف", "النخيل",
-    "الزهراء", "الوطنية",
+    "الزهراء", "الوطنية", "المصرية", "السلام", "الأندلس", "الفراعنة",
 ]
 
 AR_COMPANY_PATTERNS = [
-    "شركة %s للبذور",
-    "شركة %s للتقاوي",
-    "مؤسسة %s للتجارة",
-    "مصنع %s للبذور",
-    "شركة %s للاستثمار الزراعي",
-    "مؤسسة %s للتوريدات الزراعية",
-    "شركة %s للتعبئة والتغليف",
+    ("شركة %s للبذور والتقاوي", "seeds"),
+    ("شركة %s للاستثمار الزراعي", "agri"),
+    ("مؤسسة %s للتجارة والتوريدات", "trading"),
+    ("شركة %s للتعبئة والتغليف", "packing"),
+    ("شركة %s للتوريدات الزراعية", "supplies"),
+    ("مصنع %s للمستلزمات الزراعية", "industry"),
+    ("شركة %s للتنمية الزراعية", "development"),
+]
+
+LATIN_SLUGS = [
+    "nil", "delta", "wafa", "amal", "safa", "wadi", "sharq", "marwa",
+    "baraka", "tiba", "horus", "sinai", "reef", "nakhl", "zahra", "wataniya",
+    "masriya", "salam", "andalus", "pharaohs",
+]
+
+EMAIL_DOMAINS = [
+    "gmail.com", "yahoo.com", "outlook.com", "hotmail.com",
+]
+
+COMPANY_MAIL_DOMAINS = [
+    "agri-eg.com", "nile-seeds.com.eg", "delta-farms.com", "green-egypt.net",
+    "agro-supply.com.eg", "eltaqawy.com",
 ]
 
 
 def arabic_person():
-    return "%s %s" % (pick(AR_FIRST_NAMES), pick(AR_FAMILY_NAMES))
+    first, first_latin = pick(AR_FIRST)
+    family, family_latin = pick(AR_FAMILY)
+    return "%s %s" % (first, family), "%s.%s" % (first_latin, family_latin)
 
 
 def arabic_company():
-    return pick(AR_COMPANY_PATTERNS) % pick(AR_COMPANY_NAMES)
+    pattern, kind = pick(AR_COMPANY_PATTERNS)
+    name = pick(AR_COMPANY_NAMES)
+    slug = pick(LATIN_SLUGS)
+    return pattern % name, "%s-%s" % (slug, kind)
 
 
-AR_LEAD_TOPICS = [
-    "توريد تقاوي طماطم", "تعاقد بذور خيار", "مشروع صوبة زراعية",
-    "توريد أسمدة موسم الشتاء", "تجهيز مشتل جديد", "توريد شبكات رى",
-    "برنامج مبيدات للموسم", "توسعة مساحة البطاطس", "توريد بيتموس",
-]
+def person_email(latin):
+    return "%s%d@%s" % (latin, random.randint(11, 99), pick(EMAIL_DOMAINS))
 
-AR_BILL_LINES = [
-    "توريد خامات تعبئة", "خدمة نقل وشحن", "صيانة خط التعبئة",
-    "أجور عمالة موسمية", "كهرباء ومياه المصنع", "توريد ملصقات طباعة",
-    "إيجار مخزن", "قطع غيار ماكينات",
-]
+
+def company_email(slug):
+    return "info@%s" % slug if random.random() < 0.5 else "sales@%s.%s" % (
+        slug, pick(COMPANY_MAIL_DOMAINS)
+    )
+
+
+def eg_phone():
+    return "+20 1%d %03d %04d" % (
+        random.randint(0, 2), random.randint(100, 999), random.randint(1000, 9999)
+    )
 
 
 def eg_address():
-    return "%s، %s، %s" % (
-        "%d %s" % (random.randint(3, 90), pick(EG_STREETS)),
-        pick(EG_CITIES),
-        "مصر",
+    return "%d %s، %s" % (
+        random.randint(3, 90), pick(EG_STREETS), pick(EG_CITIES)
     )
 
 
-def vat_taxes():
-    """Egyptian VAT (14%) when the chart has it, 15% otherwise, else none."""
-    if "account.tax" not in env:
-        return env["account.tax"], env["account.tax"]
-    domain = [("company_id", "=", env.company.id)]
-    sale = env["account.tax"].search(
-        domain + [("type_tax_use", "=", "sale"), ("amount", "=", 14.0)], limit=1
-    ) or env["account.tax"].search(
-        domain + [("type_tax_use", "=", "sale"), ("amount", "=", 15.0)], limit=1
-    )
-    purchase = env["account.tax"].search(
-        domain + [("type_tax_use", "=", "purchase"), ("amount", "=", 14.0)], limit=1
-    ) or env["account.tax"].search(
-        domain + [("type_tax_use", "=", "purchase"), ("amount", "=", 15.0)], limit=1
-    )
-    return sale, purchase
+def plate():
+    letters = pick(["ط ص ع", "ط ر ب", "ط ن ج", "ط ع د", "ط س ف", "ط ق ه", "ط م ل"])
+    return "%s %d" % (letters, random.randint(1000, 9999))
 
 
 # --------------------------------------------------------------------------
-# 0) make the database look Egyptian (best effort, only on an empty ledger)
+# 0) company + VAT taxes
 # --------------------------------------------------------------------------
-def ensure_egyptian_company():
+def ensure_company():
+    """Make the database look Egyptian: EGP, Egypt, a sensible company name."""
     company = env.company
     egp = env.ref("base.EGP", raise_if_not_found=False)
     egypt = env.ref("base.eg", raise_if_not_found=False)
-    posted = 0
-    if "account.move" in env:
-        posted = env["account.move"].search_count([("state", "=", "posted")])
-    if posted or not egp or not egypt:
+    posted = env["account.move"].search_count([("state", "=", "posted")]) if has("account.move") else 0
+    if posted:
+        log("   الشركة فيها قيود مرحّلة - مش هغيّر عملتها ولا بلدها")
+        return company
+    if not egp or not egypt:
+        skipped("مفيش جنيه مصري أو مصر في قاعدة البيانات")
         return company
     values = {}
     if company.currency_id.id != egp.id:
         values["currency_id"] = egp.id
     if company.country_id.id != egypt.id:
         values["country_id"] = egypt.id
-    if company.name in ("My Company", "شركتي", "YourCompany"):
+    if company.name in ("My Company", "شركتي", "YourCompany", "شركة"):
         values["name"] = "شركة النيل للتقاوي والبذور"
     if values:
         def apply():
@@ -226,1504 +289,1822 @@ def ensure_egyptian_company():
             return True
 
         if attempt("تحويل الشركة لمصر والجنيه المصري", apply):
-            log("   الشركة اتحولت: %s - %s - %s" % (
+            log("   الشركة: %s - %s - %s" % (
                 company.name, company.country_id.name, company.currency_id.name
             ))
     return company
+
+
+def vat_taxes():
+    """Return the 14% Egyptian VAT taxes, falling back to the company defaults."""
+    if not has("account.tax"):
+        return None, None
+    domain = [
+        ("company_id", "=", env.company.id),
+        ("amount_type", "=", "percent"),
+        ("amount", ">", 0),
+        ("name", "not ilike", "WH"),
+    ]
+    sale = env["account.tax"].search(
+        domain + [("type_tax_use", "=", "sale"), ("amount", "=", 14.0)], limit=1
+    ) or env.company.account_sale_tax_id
+    purchase = env["account.tax"].search(
+        domain + [("type_tax_use", "=", "purchase"), ("amount", "=", 14.0)], limit=1
+    ) or env.company.account_purchase_tax_id
+    if not sale or not purchase:
+        sale = sale or env["account.tax"].search(
+            [("type_tax_use", "=", "sale"), ("company_id", "=", env.company.id)], limit=1
+        )
+        purchase = purchase or env["account.tax"].search(
+            [("type_tax_use", "=", "purchase"), ("company_id", "=", env.company.id)], limit=1
+        )
+    return sale, purchase
+
+
+# --------------------------------------------------------------------------
+# 1) partners
+# --------------------------------------------------------------------------
+VENDOR_PLAN = [
+    ("seeds", "مورد بذور خام", 3),
+    ("chem", "مورد مستلزمات كيماوية", 2),
+    ("pack", "مورد تعبئة وتغليف", 2),
+    ("peat", "مورد بيتموس ومستلزمات مشاتل", 1),
+    ("freight", "شركة نقل وشحن", 1),
+    ("fuel", "محطة وقود", 1),
+    ("workshop", "ورشة صيانة سيارات", 1),
+    ("insurance", "شركة تأمين", 1),
+    ("leasing", "شركة تمويل وتأجير سيارات", 1),
+    ("services", "مورد خدمات ومقاولات", 2),
+]
+
+
+def ensure_partners(company):
+    customers = env["res.partner"].search([("ref", "=like", CUST_REF + "-%")])
+    if not customers:
+        made = env["res.partner"]
+        for index in range(14):
+            name, slug = arabic_company()
+            made |= create("res.partner", {
+                "name": name,
+                "company_type": "company",
+                "email": "info@%s.%s" % (slug, pick(COMPANY_MAIL_DOMAINS)),
+                "phone": eg_phone(),
+                "street": eg_address(),
+                "city": pick(EG_CITIES),
+                "country_id": company.country_id.id,
+                "customer_rank": 1,
+                "ref": "%s-%02d" % (CUST_REF, index + 1),
+            })
+        customers = made
+    log("   %d عميل" % len(customers))
+
+    vendors = {}
+    for key, label, count in VENDOR_PLAN:
+        partners = env["res.partner"].search([("ref", "=", "%s-%s" % (VEND_REF, key))])
+        if not partners:
+            made = env["res.partner"]
+            for _index in range(count):
+                name, slug = arabic_company()
+                made |= create("res.partner", {
+                    "name": name,
+                    "company_type": "company",
+                    "email": "info@%s.%s" % (slug, pick(COMPANY_MAIL_DOMAINS)),
+                    "phone": eg_phone(),
+                    "street": eg_address(),
+                    "city": pick(EG_CITIES),
+                    "country_id": company.country_id.id,
+                    "supplier_rank": 5,
+                    "ref": "%s-%s" % (VEND_REF, key),
+                })
+            partners = made
+        vendors[key] = partners
+    total_vendors = sum(len(value) for value in vendors.values())
+    log("   %d مورد" % total_vendors)
+    return customers, vendors
+
+
+# --------------------------------------------------------------------------
+# 2) products
+# --------------------------------------------------------------------------
+# code, arabic name, kind, uom, cost, price, tracking, buy, manufacture, sale
+PRODUCT_PLAN = [
+    ("RAW-TOM", "بذور طماطم خام هجين", "raw", "kg", 850.0, 0.0, "lot", True, False, False),
+    ("RAW-CUC", "بذور خيار خام هجين", "raw", "kg", 1200.0, 0.0, "lot", True, False, False),
+    ("RAW-PEP", "بذور فلفل خام هجين", "raw", "kg", 1650.0, 0.0, "lot", True, False, False),
+    ("RAW-CHEM", "مطهر بذور سائل", "raw", "L", 320.0, 0.0, "lot", True, False, False),
+    ("RAW-BAG", "كيس تغليف 100 جم", "pack", "Units", 2.5, 0.0, "none", True, False, False),
+    ("RAW-BOX", "كرتونة تغليف 24 عبوة", "pack", "Units", 12.0, 0.0, "none", True, False, False),
+    ("RAW-LBL", "ملصق طباعة", "pack", "Units", 0.4, 0.0, "none", True, False, False),
+    ("RAW-PEAT", "بيتموس مشتل", "raw", "L", 65.0, 0.0, "none", True, False, False),
+    ("SEMI-TOM", "خلطة بذور طماطم معالجة", "semi", "kg", 990.0, 0.0, "lot", False, True, False),
+    ("SEMI-CUC", "خلطة بذور خيار معالجة", "semi", "kg", 1350.0, 0.0, "lot", False, True, False),
+    ("FG-TOM", "عبوة بذور طماطم 100 جم", "fg", "Units", 0.0, 145.0, "lot", False, True, True),
+    ("FG-CUC", "عبوة بذور خيار 50 جم", "fg", "Units", 0.0, 210.0, "lot", False, True, True),
+    ("FG-PEP", "عبوة بذور فلفل 25 جم", "fg", "Units", 0.0, 180.0, "lot", False, True, True),
+    ("FG-BOX", "كرتونة خليط مشتل 1 كجم", "fg", "Units", 0.0, 1250.0, "lot", False, True, True),
+    ("TRD-PEAT", "بيتموس مشتل 50 لتر", "trd", "Units", 320.0, 430.0, "none", True, False, True),
+    ("TRD-NET", "شبكة صوبة زراعية 100 متر", "trd", "Units", 1450.0, 1800.0, "none", True, False, True),
+    ("TRD-DRIP", "خرطوم رى بالتنقيط 400 متر", "trd", "Units", 1100.0, 1400.0, "none", True, False, True),
+    ("SRV-SHIP", "خدمة نقل وشحن للمزارع", "srv", "Units", 0.0, 500.0, "none", False, False, True),
+]
+
+CATEGORY_NAMES = {
+    "raw": "خامات ومستلزمات إنتاج",
+    "pack": "مواد تعبئة وتغليف",
+    "semi": "منتجات نصف مصنّعة",
+    "fg": "منتجات تامة الصنع",
+    "trd": "منتجات تجارية",
+    "srv": "خدمات",
+}
+
+
+def uom_by_name(name):
+    return env["uom.uom"].search([("name", "=", name)], limit=1) or env["uom.uom"].search(
+        [("name", "=", "Units")], limit=1
+    )
+
+
+def ensure_categories():
+    categories = {}
+    for kind, name in CATEGORY_NAMES.items():
+        category = env["product.category"].search([("name", "=", name)], limit=1)
+        if not category:
+            category = create("product.category", {"name": name})
+        categories[kind] = category
+    return categories
+
+
+def ensure_products(company, sale_tax, purchase_tax):
+    categories = ensure_categories()
+    sale_taxes = [(6, 0, sale_tax.ids)] if sale_tax else [(5, 0, 0)]
+    purchase_taxes = [(6, 0, purchase_tax.ids)] if purchase_tax else [(5, 0, 0)]
+    products = {}
+    created = 0
+    for code, name, kind, uom_name, cost, price, tracking, buy, manufacture, sale in PRODUCT_PLAN:
+        product = env["product.product"].search([("default_code", "=", code)], limit=1)
+        if not product:
+            values = {
+                "name": name,
+                "default_code": code,
+                "type": "service" if kind == "srv" else "consu",
+                "categ_id": categories[kind].id,
+                "uom_id": uom_by_name(uom_name).id,
+                "standard_price": cost,
+                "list_price": price,
+                "sale_ok": sale,
+                "purchase_ok": buy,
+                "tracking": tracking,
+                "invoice_policy": "order",
+                "purchase_method": "purchase",
+                "description": name,
+            }
+            if kind != "srv" and "is_storable" in env["product.template"]._fields:
+                values["is_storable"] = True
+            if sale:
+                values["taxes_id"] = sale_taxes
+            if buy:
+                values["supplier_taxes_id"] = purchase_taxes
+            product = create("product.product", values)
+            created += 1
+        products[code] = product
+    log("   %d منتج (%d جديد)" % (len(products), created))
+    return products
+
+
+# --------------------------------------------------------------------------
+# 3) warehouses, sub-locations, stock helpers
+# --------------------------------------------------------------------------
+WAREHOUSE_PLAN = [
+    ("WH", "مخزن طنطا الرئيسي"),
+    ("SH", "مخزن شبرا الخيمة"),
+    ("ALX", "مخزن الإسكندرية"),
+]
+
+SUB_LOCATIONS = [
+    ("RAW", "منطقة الخامات"),
+    ("PACK", "خط التعبئة"),
+    ("FG", "مخزن تام الصنع"),
+    ("RET", "منطقة المرتجعات"),
+]
+
+# code, warehouse, sub-location, quantity
+OPENING_STOCK = [
+    ("RAW-TOM", "WH", "RAW", 180.0),
+    ("RAW-CUC", "WH", "RAW", 120.0),
+    ("RAW-PEP", "WH", "RAW", 60.0),
+    ("RAW-CHEM", "WH", "RAW", 90.0),
+    ("RAW-PEAT", "WH", "RAW", 400.0),
+    ("RAW-BAG", "WH", "PACK", 8000.0),
+    ("RAW-BOX", "WH", "PACK", 1500.0),
+    ("RAW-LBL", "WH", "PACK", 6000.0),
+    ("SEMI-TOM", "WH", "RAW", 45.0),
+    ("SEMI-CUC", "WH", "RAW", 30.0),
+    ("FG-TOM", "WH", "FG", 320.0),
+    ("FG-CUC", "WH", "FG", 180.0),
+    ("FG-PEP", "WH", "FG", 90.0),
+    ("FG-BOX", "WH", "FG", 40.0),
+    ("TRD-PEAT", "SH", "FG", 60.0),
+    ("TRD-NET", "SH", "FG", 25.0),
+    ("TRD-DRIP", "ALX", "FG", 30.0),
+    ("FG-TOM", "SH", "FG", 120.0),
+    ("FG-CUC", "ALX", "FG", 70.0),
+    ("RAW-TOM", "ALX", "RAW", 40.0),
+]
+
+
+def ensure_warehouses(company):
+    if not need("stock.warehouse", "stock.location", "stock.quant"):
+        return {}, {}
+    warehouses = {}
+    for index, (code, name) in enumerate(WAREHOUSE_PLAN):
+        warehouse = env["stock.warehouse"].search(
+            [("code", "=", code), ("company_id", "=", company.id)], limit=1
+        )
+        if not warehouse and index == 0:
+            # reuse the warehouse that every database already has
+            warehouse = env["stock.warehouse"].search(
+                [("company_id", "=", company.id)], order="id", limit=1
+            )
+            if warehouse:
+                attempt("تسمية المخزن الرئيسي", lambda w=warehouse: w.write(
+                    {"code": code, "name": name}
+                ))
+        if warehouse and index == 0 and warehouse.name in (company.name, "My Company", "YourCompany"):
+            attempt("تسمية المخزن الرئيسي", lambda w=warehouse, n=name: w.write({"name": n}))
+        if not warehouse:
+            warehouse = attempt("مخزن %s" % name, lambda c=code, n=name: create("stock.warehouse", {
+                "name": n,
+                "code": c,
+                "company_id": company.id,
+                "reception_steps": "one_step",
+                "delivery_steps": "ship_only",
+            }))
+        if warehouse:
+            warehouses[code] = warehouse
+
+    locations = {}
+    for code, warehouse in warehouses.items():
+        locations[code] = {"STOCK": warehouse.lot_stock_id}
+        for suffix, label in SUB_LOCATIONS:
+            location = env["stock.location"].search([
+                ("name", "=", label),
+                ("location_id", "=", warehouse.lot_stock_id.id),
+            ], limit=1)
+            if not location:
+                location = attempt("موقع %s" % label, lambda l=label, s=suffix, w=warehouse: create("stock.location", {
+                    "name": l,
+                    "location_id": w.lot_stock_id.id,
+                    "usage": "internal",
+                    "company_id": company.id,
+                    "barcode": "%s-%s" % (w.code, s),
+                }))
+            if location:
+                locations[code][suffix] = location
+    log("   %d مخزن و %d موقع فرعي" % (
+        len(warehouses), sum(len(value) - 1 for value in locations.values())
+    ))
+    return warehouses, locations
+
+
+def get_lot(product, name=None):
+    name = name or "%s-%s" % (product.default_code or "LOT", TODAY.strftime("%y%m%d"))
+    lot = env["stock.lot"].search([
+        ("name", "=", name), ("product_id", "=", product.id),
+        ("company_id", "=", env.company.id),
+    ], limit=1)
+    if not lot:
+        lot = create("stock.lot", {
+            "name": name,
+            "product_id": product.id,
+            "company_id": env.company.id,
+        })
+    return lot
+
+
+def set_stock(product, location, quantity, lot_name=None):
+    """Put quantity in a location through a physical inventory adjustment."""
+    lot = get_lot(product, lot_name) if product.tracking != "none" else None
+    quant = env["stock.quant"].with_context(inventory_mode=True).create({
+        "product_id": product.id,
+        "location_id": location.id,
+        "inventory_quantity": quantity,
+        "lot_id": lot.id if lot else False,
+    })
+    quant.action_apply_inventory()
+    return quant
+
+
+def ensure_opening_stock(products, locations):
+    if not need("stock.quant"):
+        return
+    if already_done("opening_stock"):
+        log("   المخزون الافتتاحي اتعمل قبل كده - اتخطى")
+        return
+    done = 0
+    for code, warehouse_code, sub, quantity in OPENING_STOCK:
+        product = products.get(code)
+        location = locations.get(warehouse_code, {}).get(sub)
+        if not product or not location:
+            continue
+        # never top a product up twice in the same location
+        if env["stock.quant"].search_count([
+            ("product_id", "=", product.id),
+            ("location_id", "=", location.id),
+        ]):
+            continue
+        lot_name = None
+        if product.tracking != "none":
+            lot_name = "%s-OPEN-%s" % (
+                product.default_code, warehouse_code
+            )
+        if attempt("مخزون افتتاحي %s" % code, lambda p=product, l=location, q=quantity, n=lot_name: set_stock(p, l, q, n)):
+            done += 1
+    if done:
+        mark_done("opening_stock")
+    log("   %d رصيد افتتاحي" % done)
+
+
+def picking_type_of(warehouse, code):
+    return env["stock.picking.type"].search([
+        ("code", "=", code),
+        ("warehouse_id", "=", warehouse.id),
+    ], limit=1)
+
+
+def validate_picking(picking, create_backorder=False, day=None):
+    """Validate a transfer, answering the backorder wizard when it comes back."""
+    result = picking.with_context(skip_sms=True).button_validate()
+    if picking.state != "done" and isinstance(result, dict):
+        model = result.get("res_model")
+        context = result.get("context") or {}
+        if model == "stock.backorder.confirmation":
+            wizard = env[model].with_context(context).create({
+                "pick_ids": [(6, 0, picking.ids)],
+            })
+            if create_backorder:
+                wizard.process()
+            else:
+                wizard.process_cancel_backorder()
+        elif model in env:
+            wizard = env[model].with_context(context).create({})
+            for method in ("process", "action_confirm"):
+                if hasattr(wizard, method):
+                    getattr(wizard, method)()
+                    break
+    if picking.state != "done":
+        picking._action_done()
+    if picking.state == "done" and day:
+        attempt("تاريخ المستند", lambda: picking.write({"date_done": when(day, 11)}))
+    return picking
+
+
+def assign_lots_from_stock(move, quantity):
+    """Give a tracked move a lot that is really available in its source location."""
+    if move.product_id.tracking == "none":
+        return
+    if move.move_line_ids and all(line.lot_id for line in move.move_line_ids):
+        return
+    quants = env["stock.quant"].search([
+        ("product_id", "=", move.product_id.id),
+        ("location_id", "=", move.location_id.id),
+        ("lot_id", "!=", False),
+        ("quantity", ">", 0),
+    ], order="quantity desc", limit=5)
+    if not quants:
+        return
+    lot = quants[0].lot_id
+    if move.move_line_ids:
+        move.move_line_ids.write({"lot_id": lot.id})
+    else:
+        create("stock.move.line", {
+            "move_id": move.id,
+            "product_id": move.product_id.id,
+            "product_uom_id": move.product_uom.id,
+            "quantity": quantity,
+            "location_id": move.location_id.id,
+            "location_dest_id": move.location_dest_id.id,
+            "lot_id": lot.id,
+            "picking_id": move.picking_id.id,
+        })
+
+
+def do_picking(warehouse, code, partner, lines, day, partial=False,
+               origin=None, src=None, dest=None):
+    """Create and validate one transfer. lines = [(product, qty, lot_name|None)]."""
+    ptype = picking_type_of(warehouse, code)
+    if not ptype:
+        return None
+    suppliers = env.ref("stock.stock_location_suppliers")
+    customers = env.ref("stock.stock_location_customers")
+    if code == "incoming":
+        src = src or suppliers
+        dest = dest or warehouse.lot_stock_id
+    elif code == "outgoing":
+        src = src or warehouse.lot_stock_id
+        dest = dest or customers
+    picking = create("stock.picking", {
+        "picking_type_id": ptype.id,
+        "partner_id": partner.id if partner else False,
+        "location_id": src.id,
+        "location_dest_id": dest.id,
+        "scheduled_date": when(day, 9),
+        "origin": origin or "",
+        "move_ids": [
+            (0, 0, {
+                "product_id": product.id,
+                "product_uom_qty": quantity,
+                "product_uom": product.uom_id.id,
+                "location_id": src.id,
+                "location_dest_id": dest.id,
+                "date": when(day, 9),
+            })
+            for product, quantity, _lot in lines
+        ],
+    })
+    picking.action_confirm()
+    picking.action_assign()
+    wanted = {product.id: quantity for product, quantity, _lot in lines}
+    lots = {product.id: lot for product, _quantity, lot in lines}
+    for move in picking.move_ids:
+        quantity = wanted.get(move.product_id.id, move.product_uom_qty)
+        if partial and move == picking.move_ids[0]:
+            quantity = round(quantity * 0.6, 2)
+        move.quantity = quantity
+        move.picked = True
+        if code != "incoming" and move.product_id.tracking != "none":
+            assign_lots_from_stock(move, quantity)
+        if code == "incoming" and move.product_id.tracking != "none":
+            lot = get_lot(move.product_id, lots.get(move.product_id.id))
+            if move.move_line_ids:
+                move.move_line_ids.write({"lot_id": lot.id})
+            else:
+                create("stock.move.line", {
+                    "move_id": move.id,
+                    "product_id": move.product_id.id,
+                    "product_uom_id": move.product_uom.id,
+                    "quantity": quantity,
+                    "location_id": move.location_id.id,
+                    "location_dest_id": move.location_dest_id.id,
+                    "lot_id": lot.id,
+                    "picking_id": picking.id,
+                })
+    return validate_picking(picking, create_backorder=partial, day=day)
+
+
+# --------------------------------------------------------------------------
+# 4) manufacturing: work centres, routings, multi-level BoMs, orders
+# --------------------------------------------------------------------------
+WORKCENTERS = [
+    ("WC-MIX", "خط الخلط والمعالجة", 140.0),
+    ("WC-PACK", "خط التعبئة والتغليف", 95.0),
+    ("WC-LAB", "معمل فحص الجودة", 180.0),
+]
+
+BOM_PLAN = [
+    {
+        "code": "BOM-TOM", "product": "FG-TOM", "qty": 1.0, "uom": "Units",
+        "lines": [("SEMI-TOM", 0.12, "kg"), ("RAW-BAG", 1.0, "Units"), ("RAW-LBL", 1.0, "Units")],
+        "operations": [("WC-PACK", "تعبئة العبوة", 3.0), ("WC-LAB", "فحص الجودة", 1.0)],
+    },
+    {
+        "code": "BOM-CUC", "product": "FG-CUC", "qty": 1.0, "uom": "Units",
+        "lines": [("SEMI-CUC", 0.06, "kg"), ("RAW-BAG", 1.0, "Units"), ("RAW-LBL", 1.0, "Units")],
+        "operations": [("WC-PACK", "تعبئة العبوة", 2.0)],
+    },
+    {
+        "code": "BOM-PEP", "product": "FG-PEP", "qty": 1.0, "uom": "Units",
+        "lines": [("RAW-PEP", 0.03, "kg"), ("RAW-BAG", 1.0, "Units"), ("RAW-LBL", 1.0, "Units")],
+        "operations": [("WC-PACK", "تعبئة العبوة", 2.0)],
+    },
+    {
+        "code": "BOM-BOX", "product": "FG-BOX", "qty": 1.0, "uom": "Units",
+        "lines": [
+            ("SEMI-TOM", 0.4, "kg"), ("SEMI-CUC", 0.3, "kg"),
+            ("RAW-BOX", 1.0, "Units"), ("RAW-LBL", 1.0, "Units"),
+        ],
+        "operations": [("WC-MIX", "خلط المكونات", 6.0), ("WC-PACK", "تغليف الكرتونة", 4.0)],
+    },
+    {
+        "code": "BOM-SEMI-TOM", "product": "SEMI-TOM", "qty": 1.0, "uom": "kg",
+        "lines": [("RAW-TOM", 0.95, "kg"), ("RAW-CHEM", 0.05, "L")],
+        "operations": [("WC-MIX", "خلط ومعالجة", 5.0), ("WC-LAB", "فحص نقاوة", 2.0)],
+    },
+    {
+        "code": "BOM-SEMI-CUC", "product": "SEMI-CUC", "qty": 1.0, "uom": "kg",
+        "lines": [("RAW-CUC", 0.95, "kg"), ("RAW-CHEM", 0.05, "L")],
+        "operations": [("WC-MIX", "خلط ومعالجة", 5.0)],
+    },
+]
+
+# product, bom code, quantity, state to leave the order in, days back
+MO_PLAN = [
+    ("SEMI-TOM", "BOM-SEMI-TOM", 80.0, "done", 21),
+    ("SEMI-CUC", "BOM-SEMI-CUC", 50.0, "done", 20),
+    ("FG-TOM", "BOM-TOM", 400.0, "done", 18),
+    ("FG-CUC", "BOM-CUC", 220.0, "done", 15),
+    ("FG-BOX", "BOM-BOX", 35.0, "done", 10),
+    ("FG-TOM", "BOM-TOM", 300.0, "progress", 2),
+    ("FG-PEP", "BOM-PEP", 150.0, "confirmed", 1),
+    ("FG-CUC", "BOM-CUC", 120.0, "draft", 0),
+    ("SEMI-TOM", "BOM-SEMI-TOM", 40.0, "draft", 0),
+]
+
+
+def ensure_workcenters(company):
+    if not need("mrp.workcenter"):
+        return {}
+    centers = {}
+    for code, name, cost in WORKCENTERS:
+        center = env["mrp.workcenter"].search([("code", "=", code)], limit=1)
+        if not center:
+            center = attempt("مركز عمل %s" % name, lambda c=code, n=name, h=cost: create("mrp.workcenter", {
+                "name": n,
+                "code": c,
+                "costs_hour": h,
+                "company_id": company.id,
+                "time_start": 5.0,
+                "time_stop": 5.0,
+            }))
+        if center:
+            centers[code] = center
+    log("   %d مركز عمل" % len(centers))
+    return centers
+
+
+def ensure_boms(products, centers):
+    if not need("mrp.bom", "mrp.bom.line"):
+        return {}
+    boms = {}
+    created = 0
+    for plan in BOM_PLAN:
+        product = products.get(plan["product"])
+        if not product:
+            continue
+        bom = env["mrp.bom"].search([("code", "=", plan["code"])], limit=1)
+        if not bom:
+            operations = []
+            for sequence, (center_code, label, minutes) in enumerate(plan["operations"], start=1):
+                center = centers.get(center_code)
+                if not center:
+                    continue
+                operations.append((0, 0, {
+                    "name": label,
+                    "workcenter_id": center.id,
+                    "time_cycle_manual": minutes,
+                    "time_mode": "manual",
+                    "sequence": sequence * 10,
+                }))
+            values = {
+                "code": plan["code"],
+                "product_tmpl_id": product.product_tmpl_id.id,
+                "product_id": product.id,
+                "product_qty": plan["qty"],
+                "product_uom_id": uom_by_name(plan["uom"]).id,
+                "type": "normal",
+                "consumption": "flexible",
+                "bom_line_ids": [
+                    (0, 0, {
+                        "product_id": products[code].id,
+                        "product_qty": quantity,
+                        "product_uom_id": uom_by_name(uom_name).id,
+                    })
+                    for code, quantity, uom_name in plan["lines"]
+                    if code in products
+                ],
+                "operation_ids": operations,
+            }
+            bom = attempt("BoM %s" % plan["code"], lambda v=values: create("mrp.bom", v))
+            if bom:
+                created += 1
+        if bom:
+            boms[plan["code"]] = bom
+    log("   %d BoM (%d جديد، منهم %d متعدد المستويات)" % (
+        len(boms), created, len([b for b in boms if b.startswith("BOM-BOX") or b.startswith("BOM-SEMI")])
+    ))
+    return boms
+
+
+def make_mo(product, bom, quantity, day, state, origin):
+    mo = create("mrp.production", {
+        "product_id": product.id,
+        "product_qty": quantity,
+        "bom_id": bom.id,
+        "date_start": when(day, 8),
+        "origin": origin,
+    })
+    if state == "draft":
+        return mo
+    mo.action_confirm()
+    if state == "confirmed":
+        return mo
+    mo.action_assign()
+    if state == "progress":
+        mo.qty_producing = round(quantity * 0.4, 2)
+        mo._set_qty_producing()
+        for workorder in mo.workorder_ids:
+            attempt("بدء أمر الشغل", lambda w=workorder: w.button_start())
+        return mo
+
+    mo.qty_producing = quantity
+    mo._set_qty_producing()
+    if mo.product_tracking != "none" and not mo.lot_producing_ids:
+        lot = get_lot(product, "%s-%s" % (
+            product.default_code, day.strftime("%y%m%d")
+        ))
+        mo.lot_producing_ids = [(6, 0, [lot.id])]
+    for workorder in mo.workorder_ids:
+        def run(w=workorder):
+            w.button_start()
+            w.button_finish()
+            return True
+
+        attempt("إنهاء أمر الشغل", run)
+    result = mo.with_context(skip_redirection=True).button_mark_done()
+    if mo.state != "done" and isinstance(result, dict):
+        model = result.get("res_model")
+        context = result.get("context") or {}
+        if model in env:
+            wizard = env[model].with_context(context).create({})
+            for method in ("action_confirm", "process", "action_close_mo"):
+                if hasattr(wizard, method):
+                    getattr(wizard, method)()
+                    break
+    return mo
+
+
+def fill_manufacturing(company, products, centers, boms):
+    if not need("mrp.production", "mrp.bom", "stock.quant"):
+        return env["res.company"].browse()
+    orders = env["mrp.production"].search([("origin", "=like", MO_MARK + "-%")])
+    if orders:
+        log("   أوامر التصنيع موجودة قبل كده (%d) - اتخطت" % len(orders))
+        return orders
+    made = env["mrp.production"]
+    for index, (code, bom_code, quantity, state, days) in enumerate(MO_PLAN, start=1):
+        product = products.get(code)
+        bom = boms.get(bom_code)
+        if not product or not bom:
+            continue
+        origin = "%s-%02d" % (MO_MARK, index)
+        mo = attempt("أمر تصنيع %s" % origin, lambda p=product, b=bom, q=quantity, d=ago(days), s=state, o=origin: make_mo(p, b, q, d, s, o))
+        if mo:
+            made |= mo
+    log("   %d أمر تصنيع (%s)" % (
+        len(made),
+        "، ".join("%s=%d" % (state, len(made.filtered(lambda m: m.state == state)))
+                  for state in ("draft", "confirmed", "progress", "done")
+                  if made.filtered(lambda m: m.state == state)),
+    ))
+    return made
+
+
+# --------------------------------------------------------------------------
+# 5) purchasing: RFQs, orders, receipts (one partial), bills, one payment
+# --------------------------------------------------------------------------
+PO_PLAN = [
+    # key, vendor, days, lines (code, qty, unit price), state, receive, bill, pay, warehouse, sub
+    ("DEMO-PO-01", "seeds", 5, [("RAW-TOM", 60.0, 840.0), ("RAW-CUC", 40.0, 1190.0)],
+     "draft", 0.0, False, False, "WH", "RAW"),
+    ("DEMO-PO-02", "pack", 4, [("RAW-BAG", 5000.0, 2.4)], "sent", 0.0, False, False, "WH", "PACK"),
+    ("DEMO-PO-03", "pack", 30, [("RAW-BAG", 6000.0, 2.45), ("RAW-BOX", 1000.0, 11.8),
+                                ("RAW-LBL", 4000.0, 0.38)],
+     "purchase", 1.0, True, True, "WH", "PACK"),
+    ("DEMO-PO-04", "chem", 20, [("RAW-CHEM", 100.0, 315.0)],
+     "purchase", 0.6, True, False, "WH", "RAW"),
+    ("DEMO-PO-05", "seeds", 25, [("RAW-TOM", 150.0, 845.0), ("RAW-CUC", 90.0, 1210.0)],
+     "purchase", 1.0, True, False, "WH", "RAW"),
+    ("DEMO-PO-06", "peat", 12, [("RAW-PEAT", 500.0, 62.0)],
+     "purchase", 1.0, True, False, "WH", "RAW"),
+    ("DEMO-PO-07", "seeds", 8, [("RAW-PEP", 50.0, 1640.0)],
+     "purchase", 0.0, False, False, "WH", "RAW"),
+    ("DEMO-PO-08", "pack", 15, [("RAW-BOX", 200.0, 12.0)],
+     "cancel", 0.0, False, False, "WH", "PACK"),
+]
+
+
+def register_payment(moves, day):
+    if not moves or not has("account.payment.register"):
+        return False
+    journal = env["account.journal"].search([
+        ("type", "=", "bank"), ("company_id", "=", env.company.id),
+    ], limit=1)
+    values = {"payment_date": day}
+    if journal:
+        values["journal_id"] = journal.id
+
+    def pay():
+        wizard = env["account.payment.register"].with_context(
+            active_model="account.move", active_ids=moves.ids,
+        ).create(values)
+        return wizard.action_create_payments()
+
+    return attempt("تسجيل دفعة", pay)
+
+
+def fill_purchasing(company, vendors, products, locations, purchase_tax):
+    if not need("purchase.order", "purchase.order.line"):
+        return env["res.company"].browse()
+    orders = env["purchase.order"].search([("partner_ref", "=like", PO_MARK + "-%")])
+    if orders:
+        log("   أوامر الشراء موجودة قبل كده (%d) - اتخطت" % len(orders))
+        return orders
+    purchase_taxes = [(6, 0, purchase_tax.ids)] if purchase_tax else [(5, 0, 0)]
+
+    def make_po(key, vendor, days, lines, state, receive, bill, pay, warehouse_code, sub):
+        order = create("purchase.order", {
+            "partner_id": vendor.id,
+            "partner_ref": key,
+            "date_order": when(ago(days), 10),
+            "origin": key,
+            "order_line": [
+                (0, 0, {
+                    "product_id": products[code].id,
+                    "product_qty": quantity,
+                    "product_uom_id": products[code].uom_id.id,
+                    "price_unit": price,
+                    "tax_ids": purchase_taxes,
+                    "date_planned": when(ago(days - 3 if days > 3 else 0), 10),
+                })
+                for code, quantity, price in lines
+                if code in products
+            ],
+        })
+        if state == "draft":
+            return order
+        if state == "sent":
+            order.write({"state": "sent"})
+            return order
+        order.button_confirm()
+        if state == "cancel":
+            order.button_cancel()
+            return order
+
+        picking = order.picking_ids[:1] if field_ok("purchase.order", "picking_ids") else None
+        if picking and receive > 0:
+            destination = locations.get(warehouse_code, {}).get(sub)
+            if destination:
+                picking.write({"location_dest_id": destination.id})
+                picking.move_ids.write({"location_dest_id": destination.id})
+            picking.action_assign()
+            for move in picking.move_ids:
+                quantity = move.product_uom_qty
+                if receive < 1:
+                    quantity = round(quantity * receive, 2)
+                move.quantity = quantity
+                move.picked = True
+                if move.product_id.tracking != "none":
+                    lot = get_lot(move.product_id, "%s-PO-%s" % (
+                        move.product_id.default_code, key[-2:]
+                    ))
+                    if move.move_line_ids:
+                        move.move_line_ids.write({"lot_id": lot.id})
+                    else:
+                        create("stock.move.line", {
+                            "move_id": move.id,
+                            "product_id": move.product_id.id,
+                            "product_uom_id": move.product_uom.id,
+                            "quantity": quantity,
+                            "location_id": move.location_id.id,
+                            "location_dest_id": move.location_dest_id.id,
+                            "lot_id": lot.id,
+                            "picking_id": picking.id,
+                        })
+            validate_picking(picking, create_backorder=(0 < receive < 1), day=ago(days - 3 if days > 3 else 0))
+
+        if bill:
+            attempt("فاتورة مورد %s" % key, order.action_create_invoice)
+            bills = order.invoice_ids.filtered(lambda m: m.state == "draft")
+            for bill_move in bills:
+                def post_bill(m=bill_move):
+                    if not m.invoice_date:
+                        m.invoice_date = ago(days - 3 if days > 3 else 0)
+                    m.action_post()
+                    return m
+
+                attempt("ترحيل فاتورة مورد", post_bill)
+            if pay and bills:
+                register_payment(bills.filtered(lambda m: m.state == "posted"), ago(max(days - 5, 1)))
+        return order
+
+    made = env["purchase.order"]
+    for key, vendor_key, days, lines, state, receive, bill, pay, warehouse_code, sub in PO_PLAN:
+        vendor = vendors.get(vendor_key)
+        if not vendor:
+            continue
+        vendor = vendor[0]
+        order = attempt("أمر شراء %s" % key, lambda k=key, v=vendor, d=days, l=lines, s=state, r=receive, b=bill, p=pay, w=warehouse_code, sb=sub: make_po(k, v, d, l, s, r, b, p, w, sb))
+        if order:
+            made |= order
+    log("   %d أمر شراء (%s) و %d إيصال استلام" % (
+        len(made),
+        "، ".join("%s=%d" % (state, len(made.filtered(lambda o: o.state == state)))
+                  for state in ("draft", "sent", "purchase", "cancel")
+                  if made.filtered(lambda o: o.state == state)),
+        env["stock.picking"].search_count([("picking_type_code", "=", "incoming"), ("state", "=", "done")]),
+    ))
+    return made
+
+
+# --------------------------------------------------------------------------
+# 6) sales: quotations, orders, deliveries (one partial), invoices, payments
+# --------------------------------------------------------------------------
+SO_PLAN = [
+    # key, customer index, days, lines (code, qty, price), state, deliver, invoice, pay, warehouse
+    ("DEMO-SO-01", 0, 1, [("FG-TOM", 50.0, 145.0), ("FG-CUC", 20.0, 210.0)],
+     "draft", 0.0, False, False, "WH"),
+    ("DEMO-SO-02", 1, 2, [("FG-BOX", 5.0, 1250.0)], "sent", 0.0, False, False, "WH"),
+    ("DEMO-SO-03", 2, 24, [("FG-TOM", 80.0, 142.0), ("FG-CUC", 40.0, 205.0)],
+     "sale", 1.0, True, True, "WH"),
+    ("DEMO-SO-04", 3, 16, [("FG-TOM", 120.0, 148.0)], "sale", 0.6, True, False, "WH"),
+    ("DEMO-SO-05", 4, 11, [("FG-PEP", 60.0, 178.0)], "sale", 1.0, True, False, "WH"),
+    ("DEMO-SO-06", 5, 6, [("FG-BOX", 12.0, 1240.0), ("TRD-NET", 4.0, 1790.0)],
+     "sale", 0.0, False, False, "WH"),
+    ("DEMO-SO-07", 6, 9, [("FG-CUC", 90.0, 208.0)], "sale", 1.0, True, False, "WH"),
+    ("DEMO-SO-08", 7, 13, [("FG-TOM", 30.0, 145.0)], "cancel", 0.0, False, False, "WH"),
+    ("DEMO-SO-09", 8, 19, [("FG-TOM", 45.0, 144.0), ("FG-PEP", 25.0, 180.0)],
+     "sale", 1.0, True, True, "WH"),
+    ("DEMO-SO-10", 9, 7, [("TRD-PEAT", 15.0, 425.0), ("TRD-DRIP", 8.0, 1395.0)],
+     "sale", 1.0, False, False, "SH"),
+]
+
+
+def fill_sales(company, customers, products, warehouses, sale_tax):
+    if not need("sale.order", "sale.order.line"):
+        return env["res.company"].browse()
+    orders = env["sale.order"].search([("client_order_ref", "=like", SO_MARK + "-%")])
+    if orders:
+        log("   أوامر البيع موجودة قبل كده (%d) - اتخطت" % len(orders))
+        return orders
+    sale_taxes = [(6, 0, sale_tax.ids)] if sale_tax else [(5, 0, 0)]
+
+    def make_so(key, customer, days, lines, state, deliver, invoice, pay, warehouse_code):
+        warehouse = warehouses.get(warehouse_code)
+        values = {
+            "partner_id": customer.id,
+            "client_order_ref": key,
+            "origin": key,
+            "date_order": when(ago(days), 11),
+            "order_line": [
+                (0, 0, {
+                    "product_id": products[code].id,
+                    "product_uom_qty": quantity,
+                    "product_uom_id": products[code].uom_id.id,
+                    "price_unit": price,
+                    "tax_ids": sale_taxes,
+                })
+                for code, quantity, price in lines
+                if code in products
+            ],
+        }
+        if warehouse:
+            values["warehouse_id"] = warehouse.id
+        order = create("sale.order", values)
+        if state == "draft":
+            return order
+        if state == "sent":
+            order.action_quotation_sent()
+            return order
+        order.action_confirm()
+        if state == "cancel":
+            order.action_cancel()
+            return order
+
+        if deliver > 0 and field_ok("sale.order", "picking_ids"):
+            picking = order.picking_ids[:1]
+            if picking:
+                picking.action_assign()
+                for move in picking.move_ids:
+                    quantity = move.product_uom_qty
+                    if deliver < 1:
+                        quantity = round(quantity * deliver, 2)
+                    move.quantity = quantity
+                    move.picked = True
+                validate_picking(picking, create_backorder=(deliver < 1), day=ago(days - 2 if days > 2 else 0))
+
+        if invoice:
+            attempt("فاتورة عميل %s" % key, order._create_invoices)
+            invoices = order.invoice_ids.filtered(lambda m: m.state == "draft")
+            for customer_invoice in invoices:
+                attempt("ترحيل فاتورة عميل", lambda m=customer_invoice: m.action_post())
+            if pay and invoices:
+                register_payment(invoices.filtered(lambda m: m.state == "posted"), ago(max(days - 6, 1)))
+        return order
+
+    made = env["sale.order"]
+    for index, (key, customer_index, days, lines, state, deliver, invoice, pay, warehouse_code) in enumerate(SO_PLAN):
+        if not customers:
+            break
+        customer = customers[customer_index % len(customers)]
+        order = attempt("أمر بيع %s" % key, lambda k=key, c=customer, d=days, l=lines, s=state, dv=deliver, i=invoice, p=pay, w=warehouse_code: make_so(k, c, d, l, s, dv, i, p, w))
+        if order:
+            made |= order
+    log("   %d أمر بيع (%s) و %d تسليم" % (
+        len(made),
+        "، ".join("%s=%d" % (state, len(made.filtered(lambda o: o.state == state)))
+                  for state in ("draft", "sent", "sale", "cancel")
+                  if made.filtered(lambda o: o.state == state)),
+        env["stock.picking"].search_count([("picking_type_code", "=", "outgoing"), ("state", "=", "done")]),
+    ))
+    return made
+
+
+# --------------------------------------------------------------------------
+# 7) the rest of the warehouse movements
+# --------------------------------------------------------------------------
+INTERNAL_PLAN = [
+    # origin, source warehouse, source sub, dest warehouse, dest sub, product, qty, days, done
+    ("DEMO-INT-01", "WH", "FG", "SH", "FG", "FG-TOM", 100.0, 14, True),
+    ("DEMO-INT-02", "WH", "STOCK", "WH", "PACK", "SEMI-TOM", 20.0, 6, True),
+    ("DEMO-INT-03", "ALX", "FG", "WH", "FG", "TRD-PEAT", 10.0, 4, True),
+    ("DEMO-INT-04", "SH", "FG", "WH", "FG", "FG-TOM", 40.0, 1, False),
+]
+
+SCRAP_PLAN = [
+    ("DEMO-SCRAP-01", "RAW-TOM", 5.0, "WH", "RAW", 3),
+    ("DEMO-SCRAP-02", "FG-TOM", 3.0, "WH", "FG", 2),
+]
+
+ADJUST_PLAN = [
+    ("RAW-PEAT", "WH", "RAW", 40.0),
+    ("RAW-LBL", "WH", "PACK", -25.0),
+]
+
+
+def fill_internal_transfers(company, products, warehouses, locations):
+    if not need("stock.picking", "stock.move"):
+        return 0
+    made = 0
+    for origin, source_wh, source_sub, dest_wh, dest_sub, code, quantity, days, done in INTERNAL_PLAN:
+        product = products.get(code)
+        source = locations.get(source_wh, {}).get(source_sub)
+        destination = locations.get(dest_wh, {}).get(dest_sub)
+        warehouse = warehouses.get(source_wh)
+        if not product or not source or not destination or not warehouse:
+            continue
+        if env["stock.picking"].search_count([("origin", "=", origin)]):
+            continue
+        picking = attempt("تحويل داخلي %s" % origin, lambda w=warehouse, p=product, s=source, d=destination, q=quantity, day=ago(days), o=origin: do_picking(
+            w, "internal", None, [(p, q, None)], day, origin=o, src=s, dest=d,
+        ))
+        if picking and picking.state == "done":
+            made += 1
+    STATS["internal"] = made
+    log("   %d تحويل داخلي" % made)
+    return made
+
+
+def fill_scrap(company, products, locations):
+    if not need("stock.scrap"):
+        return 0
+    scrap_location = env["stock.location"].search([("usage", "=", "inventory")], limit=1)
+    if not scrap_location:
+        skipped("مفيش موقع جرد لرمي التالف")
+        return 0
+    made = 0
+    for origin, code, quantity, warehouse_code, sub, days in SCRAP_PLAN:
+        product = products.get(code)
+        location = locations.get(warehouse_code, {}).get(sub)
+        if not product or not location:
+            continue
+        if env["stock.scrap"].search_count([("origin", "=", origin)]):
+            continue
+
+        def scrap():
+            values = {
+                "product_id": product.id,
+                "scrap_qty": quantity,
+                "product_uom_id": product.uom_id.id,
+                "location_id": location.id,
+                "scrap_location_id": scrap_location.id,
+                "origin": origin,
+                "date_done": when(ago(days), 15),
+            }
+            if product.tracking != "none" and "lot_id" in env["stock.scrap"]._fields:
+                quant = env["stock.quant"].search([
+                    ("product_id", "=", product.id),
+                    ("location_id", "=", location.id),
+                    ("lot_id", "!=", False),
+                    ("quantity", ">", 0),
+                ], limit=1)
+                if quant:
+                    values["lot_id"] = quant.lot_id.id
+            record = create("stock.scrap", values)
+            if hasattr(record, "action_validate"):
+                record.action_validate()
+            else:
+                record.do_scrap()
+            return record
+
+        record = attempt("إتلاف %s" % origin, scrap)
+        if record and record.state == "done":
+            made += 1
+    STATS["scrap"] = made
+    log("   %d إتلاف" % made)
+    return made
+
+
+def fill_inventory_adjustments(company, products, locations):
+    if not need("stock.quant"):
+        return 0
+    if already_done("inventory_adjustments"):
+        log("   تسويات الجرد اتعملت قبل كده - اتخطت")
+        STATS["adjustments"] = 0
+        return 0
+    made = 0
+    for code, warehouse_code, sub, delta in ADJUST_PLAN:
+        product = products.get(code)
+        location = locations.get(warehouse_code, {}).get(sub)
+        if not product or not location:
+            continue
+
+        def adjust():
+            quant = env["stock.quant"].search([
+                ("product_id", "=", product.id),
+                ("location_id", "=", location.id),
+                ("lot_id", "=", False),
+            ], limit=1)
+            if quant:
+                quant.with_context(inventory_mode=True).write({
+                    "inventory_quantity": quant.quantity + delta,
+                })
+                quant.action_apply_inventory()
+                return quant
+            return set_stock(product, location, delta)
+
+        if attempt("تسوية جرد %s" % code, adjust):
+            made += 1
+    STATS["adjustments"] = made
+    if made:
+        mark_done("inventory_adjustments")
+    log("   %d تسوية جرد" % made)
+    return made
+
+
+def fill_customer_return(company, products, sales_orders):
+    if not need("stock.return.picking", "stock.picking"):
+        return 0
+    if env["stock.picking"].search_count([("origin", "=", RET_MARK + "-01")]):
+        log("   مرتجع العميل موجود قبل كده - اتخطى")
+        return 0
+    order = sales_orders.filtered(lambda o: o.client_order_ref == "DEMO-SO-03")[:1]
+    delivery = None
+    if order and field_ok("sale.order", "picking_ids"):
+        delivery = order.picking_ids.filtered(lambda p: p.state == "done")[:1]
+    product = products.get("FG-TOM")
+    if not delivery or not product:
+        skipped("مفيش تسليم مكتمل أعمل منه مرتجع")
+        return 0
+
+    def make_return():
+        lots = delivery.move_line_ids.filtered(
+            lambda l: l.product_id == product and l.lot_id
+        ).mapped("lot_id")
+        wizard = env["stock.return.picking"].with_context(
+            active_id=delivery.id,
+            active_model="stock.picking",
+            active_ids=delivery.ids,
+        ).create({})
+        for line in wizard.product_return_moves:
+            line.quantity = 2.0 if line.product_id == product else 0.0
+        result = wizard.action_create_returns()
+        return_picking = delivery.return_ids[:1]
+        if not return_picking and isinstance(result, dict) and result.get("res_id"):
+            return_picking = env["stock.picking"].browse(result["res_id"])
+        if not return_picking:
+            return None
+        returns_area = env["stock.location"].search([
+            ("name", "=", "منطقة المرتجعات"),
+            ("warehouse_id", "=", return_picking.picking_type_id.warehouse_id.id),
+        ], limit=1)
+        values = {"origin": RET_MARK + "-01"}
+        if returns_area:
+            values["location_dest_id"] = returns_area.id
+            return_picking.move_ids.write({"location_dest_id": returns_area.id})
+        return_picking.write(values)
+        return_picking.action_assign()
+        for move in return_picking.move_ids:
+            if move.state == "done":
+                continue
+            move.quantity = move.product_uom_qty
+            move.picked = True
+            if move.product_id.tracking != "none" and lots:
+                if move.move_line_ids:
+                    move.move_line_ids.write({"lot_id": lots[0].id})
+                else:
+                    create("stock.move.line", {
+                        "move_id": move.id,
+                        "product_id": move.product_id.id,
+                        "product_uom_id": move.product_uom.id,
+                        "quantity": move.product_uom_qty,
+                        "location_id": move.location_id.id,
+                        "location_dest_id": move.location_dest_id.id,
+                        "lot_id": lots[0].id,
+                        "picking_id": return_picking.id,
+                    })
+        return validate_picking(return_picking, day=ago(2))
+
+    picking = attempt("مرتجع عميل", make_return)
+    STATS["returns"] = 1 if picking and picking.state == "done" else 0
+    log("   مرتجع عميل: %s" % ("تم" if picking and picking.state == "done" else "اتخطى"))
+    return 1 if picking and picking.state == "done" else 0
+
+
+# --------------------------------------------------------------------------
+# 8) accounting: two manual adjustment entries
+# --------------------------------------------------------------------------
+def fill_accounting_adjustments(company):
+    if not need("account.move", "account.journal", "account.account"):
+        return 0
+    if env["account.move"].search_count([("ref", "=", ACC_MARK)]):
+        log("   قيود التسوية موجودة قبل كده - اتخطت")
+        return 0
+    journal = env["account.journal"].search([
+        ("type", "=", "general"), ("company_id", "=", company.id),
+    ], limit=1)
+    expense = env["account.account"].search([
+        ("account_type", "in", ("expense", "expense_direct_cost")),
+    ], limit=1)
+    liability = env["account.account"].search([
+        ("account_type", "=", "liability_current"),
+    ], limit=1)
+    if not journal or not expense or not liability:
+        skipped("مفيش يومية أو حسابات كافية لقيود التسوية")
+        return 0
+    made = 0
+    entries = [
+        ("تسوية كهرباء ومياه المصنع - استحقاق", 18500.0, 20),
+        ("تسوية صيانة خط التعبئة - استحقاق", 7400.0, 9),
+    ]
+    for label, amount, days in entries:
+        def create_entry(label=label, amount=amount, days=days):
+            move = create("account.move", {
+                "move_type": "entry",
+                "journal_id": journal.id,
+                "date": ago(days),
+                "ref": ACC_MARK,
+                "line_ids": [
+                    (0, 0, {
+                        "name": label,
+                        "account_id": expense.id,
+                        "debit": amount,
+                        "credit": 0.0,
+                    }),
+                    (0, 0, {
+                        "name": label,
+                        "account_id": liability.id,
+                        "debit": 0.0,
+                        "credit": amount,
+                    }),
+                ],
+            })
+            move.action_post()
+            return move
+
+        if attempt("قيد تسوية %s" % label, create_entry):
+            made += 1
+    log("   %d قيد تسوية" % made)
+    return made
+
+
+# --------------------------------------------------------------------------
+# 9) HR: departments, jobs, employees, leaves, attendance
+# --------------------------------------------------------------------------
+DEPARTMENT_PLAN = [
+    ("الإدارة", None),
+    ("الإنتاج", "الإدارة"),
+    ("المخازن", "الإدارة"),
+    ("المشتريات", "الإدارة"),
+    ("المبيعات", "الإدارة"),
+    ("الموارد البشرية", "الإدارة"),
+    ("الصيانة", "الإدارة"),
+]
+
+JOB_PLAN = [
+    ("مدير إنتاج", "الإنتاج", 1),
+    ("مشرف خط تعبئة", "الإنتاج", 3),
+    ("عامل تعبئة", "الإنتاج", 6),
+    ("أمين مخزن", "المخازن", 2),
+    ("مسؤول مشتريات", "المشتريات", 1),
+    ("مندوب مبيعات", "المبيعات", 2),
+    ("محاسب", "الإدارة", 1),
+    ("سائق", "المخازن", 2),
+    ("فني صيانة", "الصيانة", 1),
+    ("مسؤول موارد بشرية", "الموارد البشرية", 1),
+]
+
+# name, department, job, monthly wage, manager index in this list
+EMPLOYEE_PLAN = [
+    ("أحمد شعيب", "الإدارة", "محاسب", 18500.0, None),
+    ("محمود الشرقاوي", "الإنتاج", "مدير إنتاج", 24000.0, None),
+    ("مصطفى النجار", "الإنتاج", "مشرف خط تعبئة", 12500.0, 1),
+    ("كريم عبد العاطي", "الإنتاج", "عامل تعبئة", 7200.0, 2),
+    ("رضا الغزالي", "الإنتاج", "عامل تعبئة", 7000.0, 2),
+    ("هشام الشامي", "المخازن", "أمين مخزن", 9800.0, None),
+    ("وليد بدوي", "المخازن", "سائق", 8500.0, 5),
+    ("سامح سليمان", "المشتريات", "مسؤول مشتريات", 14200.0, None),
+    ("نورهان العشري", "المبيعات", "مندوب مبيعات", 11500.0, None),
+    ("سارة الطحاوي", "المبيعات", "مندوب مبيعات", 11000.0, 8),
+    ("منى مرسي", "الموارد البشرية", "مسؤول موارد بشرية", 13000.0, None),
+    ("طارق الجندي", "الصيانة", "فني صيانة", 8900.0, None),
+]
+
+LEAVE_PLAN = [
+    # employee index, days from today (start), length in days, approved
+    (3, 12, 2, True),
+    (4, 8, 1, True),
+    (6, 5, 3, True),
+    (9, 4, 2, False),
+    (11, 3, 1, False),
+]
+
+
+def ensure_departments():
+    departments = {}
+    for name, parent_name in DEPARTMENT_PLAN:
+        department = env["hr.department"].search([("name", "=", name)], limit=1)
+        if not department:
+            values = {"name": name}
+            if parent_name and parent_name in departments:
+                values["parent_id"] = departments[parent_name].id
+            department = attempt("قسم %s" % name, lambda v=values: create("hr.department", v))
+        if department:
+            departments[name] = department
+    return departments
+
+
+def ensure_jobs(departments):
+    jobs = {}
+    for name, department_name, openings in JOB_PLAN:
+        job = env["hr.job"].search([("name", "=", name)], limit=1)
+        if not job:
+            values = {"name": name, "no_of_recruitment": openings}
+            department = departments.get(department_name)
+            if department:
+                values["department_id"] = department.id
+            job = attempt("وظيفة %s" % name, lambda v=values: create("hr.job", v))
+        if job:
+            jobs[name] = job
+    return jobs
+
+
+def ensure_employees(company, departments, jobs):
+    employees = []
+    calendar = env["resource.calendar"].search([("company_id", "=", company.id)], limit=1)
+    contract_type = env["hr.contract.type"].search([("name", "=", "Permanent")], limit=1)
+    for index, (name, department_name, job_name, wage, manager_index) in enumerate(EMPLOYEE_PLAN):
+        employee = env["hr.employee"].search([("name", "=", name)], limit=1)
+        if not employee:
+            _display, latin = arabic_person()
+            values = {
+                "name": name,
+                "company_id": company.id,
+                "department_id": departments.get(department_name).id if departments.get(department_name) else False,
+                "job_id": jobs.get(job_name).id if jobs.get(job_name) else False,
+                "work_email": "%s@nile-seeds.com.eg" % latin,
+                "mobile_phone": eg_phone(),
+                "private_phone": eg_phone(),
+                "employee_type": "employee",
+                "place_of_birth": pick(EG_CITIES),
+                "birthday": date(random.randint(1980, 2000), random.randint(1, 12), random.randint(1, 28)),
+                "country_id": company.country_id.id,
+                "identification_id": "2%013d" % random.randint(1, 9999999999999),
+                "contract_date_start": ago(random.randint(200, 1200)),
+            }
+            if calendar:
+                values["resource_calendar_id"] = calendar.id
+            if manager_index is not None and manager_index < len(employees):
+                values["parent_id"] = employees[manager_index].id
+            employee = attempt("موظف %s" % name, lambda v=values: create("hr.employee", v))
+        if employee:
+            employees.append(employee)
+            version = employee.version_id[:1]
+            if version:
+                version_values = {"wage": wage}
+                if not version.contract_date_start:
+                    version_values["contract_date_start"] = employee.contract_date_start or ago(400)
+                if contract_type:
+                    version_values["contract_type_id"] = contract_type.id
+                attempt("عقد %s" % name, lambda v=version, vals=version_values: v.write(vals))
+    log("   %d موظف" % len(employees))
+    return employees
+
+
+def fill_leaves(employees):
+    if not need("hr.leave", "hr.leave.type"):
+        return 0
+    leave_type = env["hr.leave.type"].search([
+        ("requires_allocation", "=", False),
+        ("leave_validation_type", "=", "hr"),
+    ], limit=1)
+    if not leave_type:
+        skipped("مفيش نوع إجازة بدون رصيد")
+        return 0
+    made = 0
+    for employee_index, days_ago, length, approved in LEAVE_PLAN:
+        if employee_index >= len(employees):
+            continue
+        employee = employees[employee_index]
+        start = ago(days_ago)
+        # keep leave on working days, otherwise Odoo refuses it
+        while start.weekday() > 4:
+            start -= timedelta(days=1)
+        end = start + timedelta(days=length - 1)
+        if env["hr.leave"].search_count([
+            ("employee_id", "=", employee.id),
+            ("request_date_from", "=", start),
+        ]):
+            continue
+
+        def create_leave(employee=employee, start=start, end=end):
+            leave = create("hr.leave", {
+                "employee_id": employee.id,
+                "holiday_status_id": leave_type.id,
+                "name": "إجازة %s" % employee.name,
+                "request_date_from": start,
+                "request_date_to": end,
+            })
+            if approved:
+                leave.action_approve()
+            return leave
+
+        if attempt("إجازة %s" % employee.name, create_leave):
+            made += 1
+    log("   %d إجازة (%d معتمدة)" % (
+        made, env["hr.leave"].search_count([("state", "=", "validate")])
+    ))
+    return made
+
+
+def fill_attendance(employees):
+    if not need("hr.attendance"):
+        return 0
+    monday = TODAY - timedelta(days=TODAY.weekday())
+    days = []
+    for offset in range(0, 12):
+        day = monday - timedelta(days=offset)
+        if day.weekday() < 5 and day not in days:
+            days.append(day)
+    days = sorted(days)
+    made = 0
+    for employee in employees[:9]:
+        for day in days:
+            check_in = when(day, 9, random.randint(0, 25))
+            if day == TODAY and random.random() < 0.4:
+                check_out = False
+            else:
+                check_out = when(day, 17, random.randint(0, 40))
+            if env["hr.attendance"].search_count([
+                ("employee_id", "=", employee.id),
+                ("check_in", ">=", when(day, 0)),
+                ("check_in", "<", when(day + timedelta(days=1), 0)),
+            ]):
+                continue
+            if attempt("حضور %s" % employee.name, lambda e=employee, i=check_in, o=check_out: create("hr.attendance", {
+                "employee_id": e.id,
+                "check_in": i,
+                "check_out": o,
+            })):
+                made += 1
+    log("   %d سجل حضور" % made)
+    return made
+
+
+def fill_hr(company):
+    log("12) الموارد البشرية...")
+    if not need("hr.department", "hr.employee"):
+        return 0, []
+    departments = ensure_departments()
+    jobs = ensure_jobs(departments)
+    employees = ensure_employees(company, departments, jobs)
+    log("   %d قسم و %d وظيفة" % (len(departments), len(jobs)))
+    fill_leaves(employees)
+    fill_attendance(employees)
+    return len(employees), employees
+
+
+# --------------------------------------------------------------------------
+# 10) fleet: brands, models, vehicles, contracts, services, odometer
+# --------------------------------------------------------------------------
+FLEET_MODEL_PLAN = [
+    ("Toyota", "Corolla"),
+    ("Toyota", "Hiace"),
+    ("Hyundai", "Elantra"),
+    ("Isuzu", "D-Max"),
+    ("Mercedes", "Sprinter"),
+    ("Mitsubishi", "L300"),
+]
+
+# name, brand, model, plate, fuel, year, odometer, value, driver employee index
+VEHICLE_PLAN = [
+    ("تويوتا كورولا", "Toyota", "Corolla", "ط ص ع 4213", "gasoline", "2022", 62000.0, 950000.0, 0),
+    ("هيونداي إلنترا", "Hyundai", "Elantra", "ط ر ب 8891", "gasoline", "2021", 84000.0, 780000.0, 8),
+    ("إيسوزو ديماكس", "Isuzu", "D-Max", "ط ن ج 1520", "diesel", "2020", 132000.0, 690000.0, 6),
+    ("مرسيدس سبرينتر", "Mercedes", "Sprinter", "ط ع د 3344", "diesel", "2019", 186000.0, 1450000.0, 5),
+    ("تويوتا هاي إيس", "Toyota", "Hiace", "ط س ف 7761", "diesel", "2023", 41000.0, 1750000.0, 11),
+    ("ميتسوبيشي إل 300", "Mitsubishi", "L300", "ط ق ه 2098", "gasoline", "2021", 97000.0, 620000.0, 9),
+]
+
+FLEET_SERVICE_TYPES = [
+    ("تأمين شامل", "contract"),
+    ("ترخيص ورخصة", "contract"),
+    ("صيانة دورية", "service"),
+    ("تغيير زيت", "service"),
+    ("إطارات", "service"),
+    ("وقود", "service"),
+]
+
+# vehicle index, service type name, amount, started days ago, months, name
+FLEET_CONTRACT_PLAN = [
+    (0, "تأمين شامل", 18500.0, 120, 12, "تأمين شامل - كورولا"),
+    (1, "تأمين شامل", 16200.0, 200, 12, "تأمين شامل - إلنترا"),
+    (2, "تأمين شامل", 21400.0, 60, 12, "تأمين شامل - ديماكس"),
+    (3, "ترخيص ورخصة", 3200.0, 90, 12, "ترخيص ورخصة - سبرينتر"),
+    (4, "تأمين شامل", 24800.0, 30, 12, "تأمين شامل - هاي إيس"),
+]
+
+# vehicle index, service type name, description, amount, days ago, odometer
+FLEET_SERVICE_PLAN = [
+    (0, "تغيير زيت", "تغيير زيت وفلاتر", 2450.0, 45, 58000.0),
+    (0, "إطارات", "تغيير إطارات أمامية", 8600.0, 100, 52000.0),
+    (1, "صيانة دورية", "صيانة دورية 80 ألف كم", 5400.0, 35, 80000.0),
+    (2, "تغيير زيت", "تغيير زيت محرك ديزل", 3100.0, 25, 128000.0),
+    (3, "صيانة دورية", "صيانة دورية شاملة", 9800.0, 60, 180000.0),
+    (4, "وقود", "تموين وقود - دفعة المصنع", 4200.0, 8, 39000.0),
+    (5, "إطارات", "تغيير إطار خلفي", 3900.0, 20, 94000.0),
+]
+
+
+def ensure_fleet_service_types():
+    types = {}
+    for name, category in FLEET_SERVICE_TYPES:
+        service_type = env["fleet.service.type"].search([("name", "=", name)], limit=1)
+        if not service_type:
+            service_type = attempt("نوع خدمة %s" % name, lambda n=name, c=category: create("fleet.service.type", {
+                "name": n,
+                "category": c,
+            }))
+        if service_type:
+            types[name] = service_type
+    return types
+
+
+def ensure_fleet_models():
+    models = {}
+    for brand_name, model_name in FLEET_MODEL_PLAN:
+        brand = env["fleet.vehicle.model.brand"].search([("name", "=", brand_name)], limit=1)
+        if not brand:
+            brand = attempt("ماركة %s" % brand_name, lambda n=brand_name: create("fleet.vehicle.model.brand", {"name": n}))
+        if not brand:
+            continue
+        model = env["fleet.vehicle.model"].search([
+            ("name", "=", model_name), ("brand_id", "=", brand.id),
+        ], limit=1)
+        if not model:
+            model = attempt("موديل %s" % model_name, lambda n=model_name, b=brand: create("fleet.vehicle.model", {
+                "name": n,
+                "brand_id": b.id,
+            }))
+        if model:
+            models["%s %s" % (brand_name, model_name)] = model
+    return models
+
+
+def fill_fleet(company, employees, vendors):
+    log("13) إدارة السيارات (fleet)...")
+    if not need("fleet.vehicle", "fleet.vehicle.odometer"):
+        return 0
+    service_types = ensure_fleet_service_types()
+    models = ensure_fleet_models()
+    running = env["fleet.vehicle.state"].search([("name", "=", "قيد التشغيل")], limit=1)
+    if not running:
+        running = attempt("حالة سيارة", lambda: create("fleet.vehicle.state", {
+            "name": "قيد التشغيل", "sequence": 1,
+        }))
+    workshop = env["fleet.vehicle.state"].search([("name", "=", "في الورشة")], limit=1)
+    if not workshop:
+        workshop = attempt("حالة سيارة", lambda: create("fleet.vehicle.state", {
+            "name": "في الورشة", "sequence": 2,
+        }))
+
+    vehicles = []
+    profiles = {}
+    for index, (name, brand, model_name, license_plate, fuel, year, odometer, value, driver_index) in enumerate(VEHICLE_PLAN):
+        # one straight line per vehicle: km go up as the date comes closer
+        profiles[index] = (odometer, random.randint(30, 70))
+        vehicle = env["fleet.vehicle"].search([("license_plate", "=", license_plate)], limit=1)
+        if not vehicle:
+            driver_partner = env["res.partner"].search([
+                ("ref", "=", "%s-DRV-%02d" % (FLEET_MARK, index + 1)),
+            ], limit=1)
+            if not driver_partner:
+                employee = employees[driver_index] if driver_index < len(employees) else None
+                driver_partner = attempt("سائق %s" % name, lambda e=employee, i=index: create("res.partner", {
+                    "name": e.name if e else "سائق %d" % (i + 1),
+                    "company_type": "person",
+                    "phone": eg_phone(),
+                    "ref": "%s-DRV-%02d" % (FLEET_MARK, i + 1),
+                }))
+            values = {
+                "name": "%s %s" % (name, year),
+                "license_plate": license_plate,
+                "fuel_type": fuel,
+                "model_year": year,
+                "odometer": odometer,
+                "car_value": value,
+                "acquisition_date": ago(random.randint(300, 1500)),
+                "company_id": company.id,
+                "vehicle_type": "car",
+                "seats": 5 if model_name != "Sprinter" else 3,
+                "doors": 4 if model_name not in ("D-Max", "Sprinter", "L300") else 2,
+                "color": pick(["أبيض", "فضي", "رمادي", "أسود"]),
+                "transmission": "automatic" if model_name in ("Corolla", "Elantra") else "manual",
+            }
+            model = models.get("%s %s" % (brand, model_name))
+            if model:
+                values["model_id"] = model.id
+            if running:
+                values["state_id"] = running.id
+            if driver_partner:
+                values["driver_id"] = driver_partner.id
+            if driver_index < len(employees):
+                values["driver_employee_id"] = employees[driver_index].id
+            vehicle = attempt("سيارة %s" % name, lambda v=values: create("fleet.vehicle", v))
+        if vehicle:
+            vehicles.append(vehicle)
+    log("   %d سيارة" % len(vehicles))
+
+    for index, service_name, amount, days_ago, months, label in FLEET_CONTRACT_PLAN:
+        if index >= len(vehicles):
+            continue
+        vehicle = vehicles[index]
+        if env["fleet.vehicle.log.contract"].search_count([
+            ("vehicle_id", "=", vehicle.id), ("name", "=", label),
+        ]):
+            continue
+        service_type = service_types.get(service_name)
+        insurer = vendors.get("insurance")
+        values = {
+            "vehicle_id": vehicle.id,
+            "name": label,
+            "amount": amount,
+            "start_date": ago(days_ago),
+            "expiration_date": ago(days_ago - months * 30),
+            "cost_frequency": "yearly",
+            "company_id": company.id,
+        }
+        if service_type:
+            values["cost_subtype_id"] = service_type.id
+        if insurer:
+            values["insurer_id"] = insurer[0].id
+            values["purchaser_id"] = insurer[0].id
+        attempt("عقد %s" % label, lambda v=values: create("fleet.vehicle.log.contract", v))
+
+    for index, service_name, description, amount, days_ago, _planned_odometer in FLEET_SERVICE_PLAN:
+        if index >= len(vehicles):
+            continue
+        vehicle = vehicles[index]
+        if env["fleet.vehicle.log.services"].search_count([
+            ("vehicle_id", "=", vehicle.id), ("description", "=", description),
+        ]):
+            continue
+        service_type = service_types.get(service_name)
+        vendor = vendors.get("workshop") or vendors.get("fuel")
+        base, rate = profiles.get(index, (0.0, 40))
+        values = {
+            "vehicle_id": vehicle.id,
+            "description": description,
+            "amount": amount,
+            "date": ago(days_ago),
+            "state": "done",
+            "odometer": round(base - days_ago * rate, 1),
+            "company_id": company.id,
+        }
+        if service_type:
+            values["service_type_id"] = service_type.id
+        if vendor:
+            values["vendor_id"] = vendor[0].id
+        attempt("خدمة %s" % description, lambda v=values: create("fleet.vehicle.log.services", v))
+
+    readings = 0
+    for index, vehicle in enumerate(vehicles):
+        base, rate = profiles.get(index, (vehicle.odometer or 0.0, 40))
+        for days_ago in (150, 90, 30):
+            value = round(base - days_ago * rate, 1)
+            reading_date = ago(days_ago)
+            if env["fleet.vehicle.odometer"].search_count([
+                ("vehicle_id", "=", vehicle.id), ("date", "=", reading_date),
+            ]):
+                continue
+            if attempt("قراءة عداد %s" % vehicle.name, lambda v=vehicle, val=value, d=reading_date: create("fleet.vehicle.odometer", {
+                "vehicle_id": v.id,
+                "value": val,
+                "date": d,
+                "unit": "kilometers",
+                "driver_id": v.driver_id.id if v.driver_id else False,
+            })):
+                readings += 1
+    log("   %d عقد، %d زيارة صيانة، %d قراءة عداد" % (
+        env["fleet.vehicle.log.contract"].search_count([("vehicle_id", "in", [v.id for v in vehicles])]),
+        env["fleet.vehicle.log.services"].search_count([("vehicle_id", "in", [v.id for v in vehicles])]),
+        readings,
+    ))
+    return len(vehicles)
+
+
+# --------------------------------------------------------------------------
+# 11) summary
+# --------------------------------------------------------------------------
+def count(model, domain):
+    return env[model].search_count(domain) if model in env else 0
+
+
+def print_summary(company):
+    log("")
+    log("=" * 66)
+    log("ملخص الداتا - %s - %s" % (company.name, company.currency_id.name))
+    log("=" * 66)
+
+    log("   عملاء: %d | موردين: %d" % (
+        count("res.partner", [("ref", "=like", CUST_REF + "-%")]),
+        count("res.partner", [("ref", "=like", VEND_REF + "-%")]),
+    ))
+    log("   منتجات: %d (منها %d متتبعة باللوط)" % (
+        count("product.product", [("default_code", "in", [p[0] for p in PRODUCT_PLAN])]),
+        count("product.product", [("default_code", "in", [p[0] for p in PRODUCT_PLAN]), ("tracking", "!=", "none")]),
+    ))
+
+    if "stock.warehouse" in env:
+        log("   مخازن: %d | مواقع داخلية: %d" % (
+            count("stock.warehouse", [("company_id", "=", company.id)]),
+            count("stock.location", [("usage", "=", "internal")]),
+        ))
+
+    if "mrp.production" in env:
+        orders = env["mrp.production"].search([("origin", "=like", MO_MARK + "-%")])
+        log("   تصنيع: %d BoM | %d أمر تصنيع (%s)" % (
+            count("mrp.bom", [("code", "=like", "BOM-%")]),
+            len(orders),
+            "، ".join("%s=%d" % (state, len(orders.filtered(lambda m: m.state == state)))
+                      for state in ("draft", "confirmed", "progress", "done")
+                      if orders.filtered(lambda m: m.state == state)),
+        ))
+        log("   مراكز عمل: %d | عمليات على الـ BoM: %d" % (
+            count("mrp.workcenter", []),
+            count("mrp.routing.workcenter", []),
+        ))
+
+    if "purchase.order" in env:
+        orders = env["purchase.order"].search([("partner_ref", "=like", PO_MARK + "-%")])
+        log("   مشتريات: %d أمر (%s)" % (
+            len(orders),
+            "، ".join("%s=%d" % (state, len(orders.filtered(lambda o: o.state == state)))
+                      for state in ("draft", "sent", "purchase", "cancel")
+                      if orders.filtered(lambda o: o.state == state)),
+        ))
+
+    if "sale.order" in env:
+        orders = env["sale.order"].search([("client_order_ref", "=like", SO_MARK + "-%")])
+        log("   مبيعات: %d أمر (%s)" % (
+            len(orders),
+            "، ".join("%s=%d" % (state, len(orders.filtered(lambda o: o.state == state)))
+                      for state in ("draft", "sent", "sale", "cancel")
+                      if orders.filtered(lambda o: o.state == state)),
+        ))
+
+    if "stock.picking" in env:
+        pickings = env["stock.picking"].search([])
+        done = pickings.filtered(lambda p: p.state == "done")
+        log("   حركات مخزن: %d مستند (%d مرحل)" % (len(pickings), len(done)))
+        for code, label in (("incoming", "استلام"), ("outgoing", "تسليم"),
+                            ("internal", "تحويل داخلي"), ("mrp_operation", "تصنيع")):
+            subset = pickings.filtered(lambda p: p.picking_type_code == code)
+            if subset:
+                log("      %s: %d (%d مرحل)" % (label, len(subset), len(subset.filtered(lambda p: p.state == "done"))))
+        backorders = pickings.filtered(lambda p: p.backorder_id)
+        if backorders:
+            log("      backorders: %d (منها %d مفتوح)" % (
+                len(backorders), len(backorders.filtered(lambda p: p.state != "done")),
+            ))
+    log("   تحويلات داخلية: %d | إتلاف: %d | تسويات جرد: %d | مرتجعات عميل: %d" % (
+        STATS.get("internal", 0), STATS.get("scrap", 0),
+        STATS.get("adjustments", 0), STATS.get("returns", 0),
+    ))
+
+    if "account.move" in env:
+        invoices = env["account.move"].search([("move_type", "=", "out_invoice"), ("state", "=", "posted")])
+        bills = env["account.move"].search([("move_type", "=", "in_invoice"), ("state", "=", "posted")])
+        paid_invoices = len([m for m in invoices if m.payment_state in ("paid", "in_payment")])
+        paid_bills = len([m for m in bills if m.payment_state in ("paid", "in_payment")])
+        log("   محاسبة: %d فاتورة عميل (%d مدفوعة) | %d فاتورة مورد (%d مدفوعة) | %d قيد تسوية" % (
+            len(invoices), paid_invoices, len(bills), paid_bills,
+            count("account.move", [("ref", "=", ACC_MARK)]),
+        ))
+        debit = credit = 0.0
+        for line in env["account.move.line"].search([("parent_state", "=", "posted")]):
+            debit += line.debit
+            credit += line.credit
+        log("   ميزان المراجعة: مدين %.2f | دائن %.2f | الفرق %.2f" % (
+            debit, credit, round(debit - credit, 2),
+        ))
+
+    if "hr.employee" in env:
+        log("   HR: %d قسم | %d وظيفة | %d موظف | %d إجازة (%d معتمدة) | %d حضور" % (
+            count("hr.department", []),
+            count("hr.job", []),
+            count("hr.employee", [("name", "in", [e[0] for e in EMPLOYEE_PLAN])]),
+            count("hr.leave", []),
+            count("hr.leave", [("state", "=", "validate")]),
+            count("hr.attendance", []),
+        ))
+
+    if "fleet.vehicle" in env:
+        vehicles = env["fleet.vehicle"].search([("license_plate", "in", [v[3] for v in VEHICLE_PLAN])])
+        log("   fleet: %d سيارة | %d عقد | %d صيانة | %d قراءة عداد" % (
+            len(vehicles),
+            count("fleet.vehicle.log.contract", [("vehicle_id", "in", vehicles.ids)]),
+            count("fleet.vehicle.log.services", [("vehicle_id", "in", vehicles.ids)]),
+            count("fleet.vehicle.odometer", [("vehicle_id", "in", vehicles.ids)]),
+        ))
+
+    if "stock.quant" in env:
+        on_hand = env["stock.quant"].search([
+            ("product_id.default_code", "in", ["FG-TOM", "FG-CUC", "FG-BOX", "RAW-TOM", "SEMI-TOM"]),
+            ("location_id.usage", "=", "internal"),
+        ])
+        totals = {}
+        for quant in on_hand:
+            code = quant.product_id.default_code
+            totals[code] = totals.get(code, 0.0) + quant.quantity
+        log("   مخزون متاح: %s" % " | ".join(
+            "%s=%.1f" % (code, totals.get(code, 0.0))
+            for code in ("RAW-TOM", "SEMI-TOM", "FG-TOM", "FG-CUC", "FG-BOX")
+        ))
+
+    if SKIPPED:
+        log("")
+        log("   اتخطى في الرن ده:")
+        for message in SKIPPED:
+            log("      - %s" % message)
+    else:
+        log("   مفيش حاجة اتخطت - كل الموديولات موجودة.")
+    log("=" * 66)
 
 
 # --------------------------------------------------------------------------
 # the script
 # --------------------------------------------------------------------------
 def fill():
-    company = ensure_egyptian_company()
-    log("Demo data - %s - company: %s (%s)" % (
-        TODAY, company.name, company.currency_id.name
+    company = ensure_company()
+    log("")
+    log("داتا تجريبية - %s - الشركة: %s (%s)" % (
+        TODAY, company.name, company.currency_id.name,
     ))
 
-    vat_sale, vat_purchase = vat_taxes()
-    sale_taxes = [(6, 0, vat_sale.ids)]
-    purchase_taxes = [(6, 0, vat_purchase.ids)]
+    sale_tax, purchase_tax = vat_taxes()
+    log("1) الضريبة: %s" % (
+        "%s (%s%%)" % (sale_tax.name, sale_tax.amount) if sale_tax else "مفيش ضريبة على الداتابيز دي"
+    ))
 
-    already = env["res.partner"].search_count([("ref", "=", MARK)])
-    if already:
-        log("   يوجد داتا ديمو قبل كده (%d partner) - هكمل اللي ناقص بس" % already)
+    log("2) العملاء والموردين...")
+    customers, vendors = ensure_partners(company)
 
-    bank_journal = env["account.journal"].search(
-        [("type", "=", "bank"), ("company_id", "=", company.id)], limit=1
-    )
-    expense_accounts = env["account.account"].search(
-        [("account_type", "in", ("expense", "expense_direct_cost")),
-         ("company_ids", "in", [company.id])],
-        limit=4,
-    )
-    if not expense_accounts:
-        expense_accounts = env["account.account"].search(
-            [("account_type", "in", ("expense", "expense_direct_cost"))], limit=4
-        )
+    log("3) المنتجات...")
+    products = ensure_products(company, sale_tax, purchase_tax)
 
-    # ------------------------------------------------------------------ 1
-    # customers
-    customers = env["res.partner"].search(
-        [("ref", "=", MARK), ("customer_rank", ">", 0)]
-    )
-    if not customers:
-        log("1) عملاء...")
-        for _index in range(12):
-            customers |= env["res.partner"].create({
-                "name": arabic_company(),
-                "email": fake.company_email(),
-                "phone": fake.phone_number(),
-                "street": eg_address(),
-                "city": pick(EG_CITIES),
-                "country_id": company.country_id.id,
-                "customer_rank": 1,
-                "ref": MARK,
-            })
-    log("   %d عميل" % len(customers))
+    log("4) المخازن والمواقع...")
+    warehouses, locations = ensure_warehouses(company)
 
-    # ------------------------------------------------------------------ 2
-    # products
-    products = env["product.product"].search([("default_code", "=like", "KPD-%")])
-    if not products:
-        log("2) منتجات...")
-        product_fields = env["product.product"]._fields
-        for index, (name, cost, price) in enumerate(SALE_PRODUCTS):
-            values = {
-                "name": name,
-                "default_code": "KPD-%03d" % (index + 1),
-                "type": "consu",
-                "standard_price": cost,
-                "list_price": price,
-                "sale_ok": True,
-                "purchase_ok": True,
-                "taxes_id": sale_taxes,
-                "supplier_taxes_id": purchase_taxes,
-            }
-            if "is_storable" in product_fields:
-                values["is_storable"] = True
-            products |= env["product.product"].create(values)
-    log("   %d منتج" % len(products))
-    if not products:
-        products = env["product.product"].search([], limit=10)
-    if not products:
-        log("! مفيش منتجات على الداتابيز دي، مش هينفع أكمل. ثبّت موديول Sales أو ضيف منتج يدوي.")
-        return
+    log("5) المخزون الافتتاحي...")
+    ensure_opening_stock(products, locations)
 
-    # ------------------------------------------------------------------ 3
-    # vendors
-    vendors = env["res.partner"].search(
-        [("ref", "=", MARK), ("supplier_rank", ">", 0)]
-    )
-    if not vendors:
-        log("3) موردين...")
-        for _index in range(12):
-            vendors |= env["res.partner"].create({
-                "name": arabic_company(),
-                "email": fake.company_email(),
-                "phone": fake.phone_number(),
-                "street": eg_address(),
-                "city": pick(EG_CITIES),
-                "country_id": company.country_id.id,
-                "supplier_rank": 5,
-                "ref": MARK,
-            })
-    log("   %d مورد" % len(vendors))
+    log("6) مراكز العمل والـ BoMs...")
+    centers = ensure_workcenters(company)
+    boms = ensure_boms(products, centers)
 
-    # ------------------------------------------------------------------ 4
-    # purchase orders, backdated
-    if "purchase.order" in env:
-        existing = env["purchase.order"].search_count(
-            [("partner_id", "in", vendors.ids)]
-        )
-        if not existing:
-            log("4) أوامر شراء...")
+    log("7) المشتريات...")
+    purchase_orders = fill_purchasing(company, vendors, products, locations, purchase_tax)
 
-            def make_pos():
-                for _index in range(30):
-                    day = ago(random.randint(0, 88))
-                    order = env["purchase.order"].create({
-                        "partner_id": pick(vendors).id,
-                        "date_order": when(day),
-                        "order_line": [
-                            (0, 0, {
-                                "product_id": pick(products).id,
-                                "product_qty": random.randint(10, 50),
-                                "price_unit": money(120, 1400),
-                                "tax_ids": purchase_taxes,
-                            })
-                            for _line in range(random.randint(1, 3))
-                        ],
-                    })
-                    order.button_confirm()
-                return True
+    log("8) التصنيع...")
+    manufacturing_orders = fill_manufacturing(company, products, centers, boms)
 
-            attempt("أوامر الشراء", make_pos)
-        log("   أوامر الشراء جاهزة")
+    log("9) المبيعات...")
+    sales_orders = fill_sales(company, customers, products, warehouses, sale_tax)
 
-    # ------------------------------------------------------------------ 5
-    # sale orders: some today, some yesterday, the rest across the window
-    existing = env["sale.order"].search_count([("partner_id", "in", customers.ids)])
-    if not existing:
-        log("5) أوامر بيع...")
+    log("10) باقي حركات المخزن...")
+    fill_internal_transfers(company, products, warehouses, locations)
+    fill_scrap(company, products, locations)
+    fill_inventory_adjustments(company, products, locations)
+    fill_customer_return(company, products, sales_orders)
 
-        def make_sales():
-            days = [0, 0, 0, 0, 0, 1, 1, 1, 1] + [
-                random.randint(2, 88) for _index in range(26)
-            ]
-            for day_back in days:
-                order = env["sale.order"].create({
-                    "partner_id": pick(customers).id,
-                    "date_order": when(ago(day_back), random.randint(9, 17)),
-                    "order_line": [
-                        (0, 0, {
-                            "product_id": pick(products).id,
-                            "product_uom_qty": random.randint(1, 8),
-                            "price_unit": money(240, 1800),
-                            "tax_ids": sale_taxes,
-                        })
-                        for _line in range(random.randint(1, 3))
-                    ],
-                })
-                order.action_confirm()
-            # a few still open as quotations
-            for _index in range(5):
-                env["sale.order"].create({
-                    "partner_id": pick(customers).id,
-                    "date_order": when(ago(random.randint(0, 20))),
-                    "order_line": [
-                        (0, 0, {
-                            "product_id": pick(products).id,
-                            "product_uom_qty": random.randint(1, 5),
-                            "price_unit": money(240, 1800),
-                            "tax_ids": sale_taxes,
-                        })
-                    ],
-                })
-            return True
-
-        attempt("أوامر البيع", make_sales)
-    log("   أوامر البيع جاهزة")
-
-    # ------------------------------------------------------------------ 6
-    # customer invoices, spread over time, then payments on some of them
-    existing = env["account.move"].search_count(
-        [("move_type", "=", "out_invoice"), ("partner_id", "in", customers.ids)]
-    )
-    invoices = env["account.move"]
-    if not existing:
-        log("6) فواتير العملاء...")
-
-        def make_invoices():
-            made = env["account.move"]
-            failures = 0
-            for days_back, count in INVOICE_SCHEDULE:
-                for _index in range(count):
-                    day = ago(days_back)
-                    # one savepoint per invoice: a single bad one must not
-                    # throw away the other fifty
-                    try:
-                        with env.cr.savepoint():
-                            invoice = env["account.move"].create({
-                                "move_type": "out_invoice",
-                                "partner_id": pick(customers).id,
-                                "invoice_date": day,
-                                "date": day,
-                                # due on receipt. Without a payment term Odoo
-                                # defaults invoice_date_due to today, which
-                                # would put every invoice in the 0-30 bucket.
-                                "invoice_date_due": day,
-                                "invoice_payment_term_id": False,
-                                "invoice_line_ids": [
-                                    (0, 0, {
-                                        "product_id": pick(products).id,
-                                        "quantity": random.randint(1, 6),
-                                        "price_unit": money(240, 1800),
-                                        "tax_ids": sale_taxes,
-                                    })
-                                    for _line in range(random.randint(1, 3))
-                                ],
-                            })
-                            invoice.action_post()
-                            if invoice.invoice_date_due != day:
-                                try:
-                                    invoice.invoice_date_due = day
-                                except Exception:
-                                    pass
-                            made |= invoice
-                    except Exception as error:
-                        failures += 1
-                        if failures <= 2:
-                            log("   ! فاتورة اتخطت: %s" % error)
-                        if failures >= 5:
-                            log("   ! فشل كتير في الفواتير، بوقف هنا وأكمل الباقي")
-                            return made
-            return made
-
-        invoices = attempt("فواتير العملاء", make_invoices, env["account.move"])
-    else:
-        invoices = env["account.move"].search([
-            ("move_type", "=", "out_invoice"),
-            ("partner_id", "in", customers.ids),
-        ])
-    log("   %d فاتورة" % len(invoices))
-
-    # payments: a quarter settled in full, a tenth part paid, the rest open
-    if invoices and bank_journal:
-        already_paid = env["account.payment"].search_count(
-            [("partner_id", "in", customers.ids)]
-        )
-        if not already_paid:
-            log("   دفعات على جزء من الفواتير...")
-
-            def make_payments():
-                paid = 0
-                for invoice in invoices:
-                    if not invoice.invoice_date or invoice.invoice_date >= TODAY:
-                        continue
-                    if invoice.amount_residual <= 0:
-                        continue
-                    roll = random.random()
-                    if roll < 0.25:
-                        amount = invoice.amount_residual
-                    elif roll < 0.35:
-                        amount = round(invoice.amount_residual * random.uniform(0.4, 0.7), 2)
-                    else:
-                        continue
-                    latest = min(
-                        TODAY,
-                        invoice.invoice_date + timedelta(days=random.randint(1, 20)),
-                    )
-                    wizard = env["account.payment.register"].with_context(
-                        active_model="account.move",
-                        active_ids=invoice.ids,
-                    ).create({
-                        "payment_date": latest,
-                        "amount": amount,
-                        "journal_id": bank_journal.id,
-                    })
-                    wizard.action_create_payments()
-                    paid += 1
-                return paid
-
-            settled = attempt("الدفعات", make_payments, 0)
-            log("   %s دفعة" % settled)
-    else:
-        log("   ! مفيش bank journal، الدفعات اتخطت")
-
-    # ------------------------------------------------------------------ 7
-    # vendor bills: this is what gives expenses and gross margin
-    existing = env["account.move"].search_count(
-        [("move_type", "=", "in_invoice"), ("partner_id", "in", vendors.ids)]
-    )
-    bills = env["account.move"]
-    if not existing:
-        log("7) فواتير الموردين (المصروفات)...")
-
-        def make_bills():
-            made = env["account.move"]
-            for _index in range(22):
-                day = ago(random.randint(0, 85))
-                line = {
-                    "name": pick(AR_BILL_LINES),
-                    "quantity": 1,
-                    "price_unit": money(3000, 60000),
-                    "tax_ids": purchase_taxes,
-                }
-                if expense_accounts:
-                    line["account_id"] = pick(expense_accounts).id
-                else:
-                    line["product_id"] = pick(products).id
-                bill = env["account.move"].create({
-                    "move_type": "in_invoice",
-                    "partner_id": pick(vendors).id,
-                    "invoice_date": day,
-                    "date": day,
-                    "invoice_date_due": day + timedelta(days=30),
-                    "invoice_line_ids": [(0, 0, line)],
-                })
-                bill.action_post()
-                if bill.invoice_date_due != day + timedelta(days=30):
-                    try:
-                        bill.invoice_date_due = day + timedelta(days=30)
-                    except Exception:
-                        pass
-                made |= bill
-            return made
-
-        bills = attempt("فواتير الموردين", make_bills, env["account.move"])
-    else:
-        bills = env["account.move"].search([
-            ("move_type", "=", "in_invoice"),
-            ("partner_id", "in", vendors.ids),
-        ])
-    log("   %d فاتورة مورد" % len(bills))
-
-    if bills and bank_journal:
-        already_paid = env["account.payment"].search_count(
-            [("partner_id", "in", vendors.ids)]
-        )
-        if not already_paid:
-            def pay_some_bills():
-                paid = 0
-                for bill in bills[:6]:
-                    if bill.amount_residual <= 0:
-                        continue
-                    wizard = env["account.payment.register"].with_context(
-                        active_model="account.move",
-                        active_ids=bill.ids,
-                    ).create({
-                        "payment_date": min(TODAY, bill.invoice_date + timedelta(days=12)),
-                        "journal_id": bank_journal.id,
-                    })
-                    wizard.action_create_payments()
-                    paid += 1
-                return paid
-
-            settled = attempt("دفعات الموردين", pay_some_bills, 0)
-            log("   %s دفعة مورد" % settled)
-
-    # ------------------------------------------------------------------ 8
-    # CRM opportunities. type must be opportunity: a plain lead is not counted
-    # by the pipeline card.
-    if "crm.lead" in env:
-        existing = env["crm.lead"].search_count(
-            [("partner_id", "in", customers.ids)]
-        )
-        if not existing:
-            log("8) فرص البيع في CRM...")
-
-            def make_leads():
-                for _index in range(45):
-                    env["crm.lead"].create({
-                        "name": "فرصة بيع - %s" % pick(AR_LEAD_TOPICS),
-                        "type": "opportunity",
-                        "partner_id": pick(customers).id,
-                        "expected_revenue": money(20000, 400000),
-                        "probability": pick([10, 25, 40, 60, 75, 90]),
-                    })
-                return True
-
-            attempt("فرص CRM", make_leads)
-        log("   فرص CRM جاهزة")
-
-    # ------------------------------------------------------------------ 9
-    # stock on hand and reorder points
-    if "stock.quant" in env and "stock.warehouse" in env:
-        warehouse = env["stock.warehouse"].search(
-            [("company_id", "=", company.id)], limit=1
-        )
-        if warehouse:
-            existing = env["stock.quant"].search_count(
-                [("product_id", "in", products.ids), ("quantity", ">", 0)]
-            )
-            if not existing:
-                log("9) مخزون...")
-
-                def make_stock():
-                    location = warehouse.lot_stock_id
-                    for product in products:
-                        env["stock.quant"]._update_available_quantity(
-                            product, location, random.randint(20, 400)
-                        )
-                    if "stock.warehouse.orderpoint" in env:
-                        for product in products[:4]:
-                            on_hand = sum(
-                                env["stock.quant"].search([
-                                    ("product_id", "=", product.id),
-                                    ("location_id", "=", location.id),
-                                ]).mapped("quantity")
-                            )
-                            env["stock.warehouse.orderpoint"].create({
-                                "product_id": product.id,
-                                "warehouse_id": warehouse.id,
-                                "location_id": location.id,
-                                "product_min_qty": on_hand + 50,
-                                "product_max_qty": on_hand + 200,
-                            })
-                    return True
-
-                attempt("المخزون", make_stock)
-            log("   مخزون جاهز")
-
-    # ------------------------------------------------------------------ 10
-    # point of sale takings for today, best effort
-    if "pos.order" in env and "pos.session" in env:
-        existing = env["pos.order"].search_count([])
-        if not existing:
-            log("10) نقطة البيع...")
-
-            def make_pos_orders():
-                config = env["pos.config"].search(
-                    [("company_id", "=", company.id)], limit=1
-                )
-                if not config:
-                    return "no config"
-                session = env["pos.session"].search(
-                    [("config_id", "=", config.id), ("state", "=", "opened")], limit=1
-                )
-                if not session:
-                    session = env["pos.session"].create({
-                        "config_id": config.id,
-                        "user_id": env.uid,
-                    })
-                    session.action_pos_session_open()
-                for _index in range(8):
-                    amount = money(150, 2400)
-                    env["pos.order"].create({
-                        "session_id": session.id,
-                        "partner_id": pick(customers).id,
-                        "date_order": when(TODAY, random.randint(9, 18)),
-                        "amount_tax": 0.0,
-                        "amount_total": amount,
-                        "amount_paid": amount,
-                        "amount_return": 0.0,
-                        "lines": [
-                            (0, 0, {
-                                "product_id": pick(products).id,
-                                "qty": 1,
-                                "price_unit": amount,
-                                "price_subtotal": amount,
-                                "price_subtotal_incl": amount,
-                                "tax_ids": [(6, 0, [])],
-                            })
-                        ],
-                    })
-                return True
-
-            attempt("نقطة البيع", make_pos_orders)
-        log("   نقطة البيع جاهزة")
-
-    # ------------------------------------------------------------------ 11
-    # a few open activities for the footer
-    if "mail.activity" in env:
-        existing = env["mail.activity"].search_count(
-            [("res_model", "=", "res.partner"), ("res_id", "in", customers.ids)]
-        )
-        if not existing:
-            def make_activities():
-                activity_type = env["mail.activity.type"].search([], limit=1)
-                if not activity_type:
-                    return "no type"
-                for offset, partner in enumerate(customers[:8]):
-                    env["mail.activity"].create({
-                        "res_model": "res.partner",
-                        "res_model_id": env["ir.model"]._get("res.partner").id,
-                        "res_id": partner.id,
-                        "activity_type_id": activity_type.id,
-                        "date_deadline": ago(offset * 2),
-                        "summary": "متابعة عرض السعر",
-                        "user_id": env.uid,
-                    })
-                return True
-
-            attempt("الأنشطة", make_activities)
-
-    # ------------------------------------------------------------------ 12
-    # warehouses, manufacturing, HR, accounting, stock documents
-    fill_sale_invoice_links(company, customers)
-    fill_warehouses(company)
-    fill_manufacturing(company, sale_taxes, purchase_taxes)
-    fill_hr(company)
+    log("11) قيود التسوية...")
     fill_accounting_adjustments(company)
-    fill_inventory_adjustments(company)
-    fill_payment_mix(company, invoices, bills, bank_journal)
-    fill_stock_documents(company, vendors, customers, sale_taxes, purchase_taxes)
 
-    # ------------------------------------------------------------------ 13
-    env.cr.commit()
-    log("تم الحفظ (commit).")
+    _employee_count, employees = fill_hr(company)
+    fill_fleet(company, employees, vendors)
 
     print_summary(company)
-
-    # what the dashboard will now read, straight from the module itself
-    if "kpi.board" in env:
-        data = env["kpi.board"].get_board_data("month")
-        log("")
-        log("لوحة المؤشرات هتقول كده دلوقتي:")
-        log("   الإيراد (%s): %s %s" % (data["period_label"], data["revenue"], data["currency"]))
-        log("   المقارنة: %s" % data["delta"]["text"])
-        log("   أعمار الذمم: %s" % " / ".join(
-            "%s=%s" % (row["label"], row["amount"]) for row in data["aging"]
-        ))
-        log("   مصروفات: %s - هامش: %s" % (data["rvc"]["expenses"], data["rvc"]["margin"]))
-        log("   الشريط الجانبي: %s" % " | ".join(
-            "%s %s" % (item["label"], item["value"]) for item in data["rail"]
-        ))
-        log("   تذييل: %s" % (data["footer_right"] or "-"))
-    else:
-        log("   (موديول kpi_board مش متثبت على الداتابيز دي)")
-
-
-# --------------------------------------------------------------------------
-# 11b) invoice a few confirmed sale orders, so some invoices match an order
-# --------------------------------------------------------------------------
-def fill_sale_invoice_links(company, customers):
-    if "sale.order" not in env or "account.move" not in env:
-        return
-    if env["account.move"].search_count([
-        ("move_type", "=", "out_invoice"),
-        ("invoice_origin", "!=", False),
-    ]):
-        log("11b) فيه فواتير متولدة من أوامر بيع قبل كده - اتخطى")
-        return
-    orders = env["sale.order"].search([
-        ("state", "=", "sale"),
-        ("partner_id", "in", customers.ids),
-        ("invoice_ids", "=", False),
-    ], limit=6)
-    if not orders:
-        log("11b) كل أوامر البيع مفوترة قبل كده - اتخطى")
-        return
-    log("11b) فواتير متولدة من أوامر بيع...")
-    made = 0
-
-    def invoice_orders():
-        count = 0
-        for order in orders:
-            try:
-                with env.cr.savepoint():
-                    invoice = order._create_invoices()
-                    invoice.action_post()
-                    count += 1
-            except Exception as error:
-                log("   ! أمر بيع اتخطى: %s" % error)
-        return count
-
-    made = attempt("فواتير أوامر البيع", invoice_orders, 0)
-    log("   %s فاتورة من أمر بيع" % made)
-
-
-# --------------------------------------------------------------------------
-# 12) two extra warehouses
-# --------------------------------------------------------------------------
-def fill_warehouses(company):
-    if "stock.warehouse" not in env:
-        log("12) مفيش مخازن (stock) على الداتابيز دي - اتخطت المخازن الزيادة")
-        return env["res.company"].browse()
-    log("12) مخازن إضافية...")
-    made = env["stock.warehouse"]
-    for code, name in (("WH2", "فرع طنطا"), ("WH3", "فرع الإسكندرية")):
-        warehouse = env["stock.warehouse"].search(
-            [("code", "=", code), ("company_id", "=", company.id)], limit=1
-        )
-        if not warehouse:
-            def create_warehouse(code=code, name=name):
-                return env["stock.warehouse"].create({
-                    "name": name,
-                    "code": code,
-                    "company_id": company.id,
-                })
-
-            warehouse = attempt("مخزن %s" % name, create_warehouse)
-        if warehouse:
-            made |= warehouse
-    log("   %d مخزن إضافي" % len(made))
-    return made
-
-
-# --------------------------------------------------------------------------
-# 13) manufacturing: components, BoMs, stock, manufacturing orders
-# --------------------------------------------------------------------------
-MRP_PRODUCTS = [
-    # code, name, uom, weight, buy, manufacture, tracking, cost, price
-    ("MRP-RAW-TOM", "بذور طماطم خام", "kg", 1.0, True, False, "none", 850.0, 0.0),
-    ("MRP-RAW-CUC", "بذور خيار خام", "kg", 1.0, True, False, "none", 1200.0, 0.0),
-    ("MRP-RAW-BAG", "كيس تغليف 100 جم", "unit", 0.01, True, False, "none", 2.5, 0.0),
-    ("MRP-RAW-BOX", "كرتونة تغليف 24 عبوة", "unit", 0.35, True, False, "none", 12.0, 0.0),
-    ("MRP-RAW-LBL", "ملصق طباعة", "unit", 0.001, True, False, "none", 0.4, 0.0),
-    ("MRP-SEMI-MIX", "خليط بذور مشتل - نصف مصنّع", "kg", 1.0, False, True, "lot", 990.0, 0.0),
-    ("MRP-FIN-TOM", "عبوة بذور طماطم 100 جم", "unit", 0.11, False, True, "lot", 87.9, 145.0),
-    ("MRP-FIN-MIX", "كرتونة خليط مشتل 1 كجم", "unit", 1.4, False, True, "lot", 1002.0, 1250.0),
-]
-
-MRP_BOMS = [
-    {
-        "code": "MRPDEMO-BOM-TOM",
-        "product": "MRP-FIN-TOM",
-        "qty": 1.0,
-        "uom": "unit",
-        "lines": [("MRP-RAW-TOM", 0.1, "kg"), ("MRP-RAW-BAG", 1.0, "unit"),
-                  ("MRP-RAW-LBL", 1.0, "unit")],
-    },
-    {
-        "code": "MRPDEMO-BOM-MIX",
-        "product": "MRP-FIN-MIX",
-        "qty": 1.0,
-        "uom": "unit",
-        "lines": [("MRP-SEMI-MIX", 1.0, "kg"), ("MRP-RAW-BOX", 1.0, "unit")],
-    },
-    {
-        "code": "MRPDEMO-BOM-SEMI",
-        "product": "MRP-SEMI-MIX",
-        "qty": 1.0,
-        "uom": "kg",
-        "lines": [("MRP-RAW-TOM", 0.6, "kg"), ("MRP-RAW-CUC", 0.4, "kg")],
-    },
-]
-
-# product, bom code, quantity, state to leave the MO in
-MRP_MO_PLAN = [
-    ("MRP-FIN-TOM", "MRPDEMO-BOM-TOM", 200.0, "confirmed"),
-    ("MRP-FIN-MIX", "MRPDEMO-BOM-MIX", 20.0, "confirmed"),
-    ("MRP-FIN-TOM", "MRPDEMO-BOM-TOM", 300.0, "progress"),
-    ("MRP-FIN-TOM", "MRPDEMO-BOM-TOM", 50.0, "done"),
-    ("MRP-SEMI-MIX", "MRPDEMO-BOM-SEMI", 40.0, "draft"),
-]
-
-
-def uom_of(kind):
-    xmlid = "uom.product_uom_kgm" if kind == "kg" else "uom.product_uom_unit"
-    return env.ref(xmlid)
-
-
-def mrp_route(kind):
-    if kind == "buy":
-        return (
-            env.ref("purchase_stock.route_warehouse0_buy", raise_if_not_found=False)
-            or env["stock.route"].search([("name", "=", "Buy")], limit=1)
-        )
-    return (
-        env.ref("mrp.route_warehouse0_manufacture", raise_if_not_found=False)
-        or env["stock.route"].search([("name", "=", "Manufacture")], limit=1)
-    )
-
-
-def fill_manufacturing(company, sale_taxes, purchase_taxes):
-    if "mrp.bom" not in env or "stock.quant" not in env:
-        log("13) موديول التصنيع (mrp) مش متثبت على الداتابيز دي - اتخطت داتا التصنيع")
-        return
-    log("13) داتا التصنيع (خامات - BoM - أوامر تصنيع)...")
-
-    warehouse = env["stock.warehouse"].search(
-        [("company_id", "=", company.id)], order="id", limit=1
-    )
-    stock_location = warehouse.lot_stock_id
-    mrp_type = env["stock.picking.type"].search(
-        [("code", "=", "mrp_operation"), ("warehouse_id", "=", warehouse.id)], limit=1
-    )
-
-    # --- products ---------------------------------------------------------
-    products = {}
-    for code, name, uom_kind, weight, buy_ok, mfg_ok, tracking, cost, price in MRP_PRODUCTS:
-        product = env["product.product"].search([("default_code", "=", code)], limit=1)
-        if not product:
-            def create_product(code=code, name=name, uom_kind=uom_kind, weight=weight,
-                               buy_ok=buy_ok, mfg_ok=mfg_ok, tracking=tracking,
-                               cost=cost, price=price):
-                uom = uom_of(uom_kind)
-                route = mrp_route("buy" if buy_ok else "mfg")
-                return env["product.product"].create({
-                    "name": name,
-                    "default_code": code,
-                    "type": "consu",
-                    "is_storable": True,
-                    "uom_id": uom.id,
-                    "weight": weight,
-                    "standard_price": cost,
-                    "list_price": price,
-                    "sale_ok": price > 0,
-                    "purchase_ok": buy_ok,
-                    "tracking": tracking,
-                    "taxes_id": sale_taxes,
-                    "supplier_taxes_id": purchase_taxes,
-                    "route_ids": [(6, 0, route.ids)] if route else [(6, 0, [])],
-                })
-
-            product = attempt("منتج %s" % name, create_product)
-        if product:
-            products[code] = product
-    log("   %d منتج تصنيع" % len(products))
-
-    # --- BoMs -------------------------------------------------------------
-    boms = {}
-    for spec in MRP_BOMS:
-        bom = env["mrp.bom"].search([("code", "=", spec["code"])], limit=1)
-        if not bom:
-            def create_bom(spec=spec):
-                product = products.get(spec["product"])
-                if not product:
-                    return False
-                lines = []
-                for line_code, qty, line_uom in spec["lines"]:
-                    component = products.get(line_code)
-                    if not component:
-                        continue
-                    lines.append((0, 0, {
-                        "product_id": component.id,
-                        "product_qty": qty,
-                        "product_uom_id": uom_of(line_uom).id,
-                    }))
-                return env["mrp.bom"].create({
-                    "code": spec["code"],
-                    "product_tmpl_id": product.product_tmpl_id.id,
-                    "product_qty": spec["qty"],
-                    "product_uom_id": uom_of(spec["uom"]).id,
-                    "type": "normal",
-                    "consumption": "flexible",
-                    "bom_line_ids": lines,
-                })
-
-            bom = attempt("BoM %s" % spec["code"], create_bom)
-        if bom:
-            boms[spec["code"]] = bom
-    log("   %d BoM" % len(boms))
-
-    # --- a work center and one operation on the two-level BoM -------------
-    if "mrp.workcenter" in env and boms.get("MRPDEMO-BOM-MIX"):
-        def make_operation():
-            workcenter = env["mrp.workcenter"].search(
-                [("name", "=", "خط التعبئة")], limit=1
-            ) or env["mrp.workcenter"].create({
-                "name": "خط التعبئة",
-                "code": "PACK",
-                "costs_hour": 95.0,
-                "company_id": company.id,
-            })
-            bom = boms["MRPDEMO-BOM-MIX"]
-            if not bom.operation_ids:
-                env["mrp.routing.workcenter"].create({
-                    "name": "تعبئة وتغليف",
-                    "bom_id": bom.id,
-                    "workcenter_id": workcenter.id,
-                    "time_cycle_manual": 5.0,
-                    "time_mode": "manual",
-                })
-            return True
-
-        attempt("مركز العمل والعمليات", make_operation)
-
-    # --- component stock in the main warehouse ----------------------------
-    opening = {
-        "MRP-RAW-TOM": (120.0, None),
-        "MRP-RAW-CUC": (80.0, None),
-        "MRP-RAW-BAG": (5000.0, None),
-        "MRP-RAW-BOX": (400.0, None),
-        "MRP-RAW-LBL": (5000.0, None),
-        "MRP-SEMI-MIX": (60.0, "SEMI-2026-001"),
-    }
-
-    def make_component_stock():
-        for code, (qty, lot_name) in opening.items():
-            product = products.get(code)
-            if not product:
-                continue
-            existing = env["stock.quant"].search_count([
-                ("product_id", "=", product.id),
-                ("location_id", "=", stock_location.id),
-                ("quantity", ">", 0),
-            ])
-            if existing:
-                continue
-            lot = False
-            if lot_name and product.tracking != "none":
-                lot = env["stock.lot"].search(
-                    [("name", "=", lot_name), ("product_id", "=", product.id)], limit=1
-                ) or env["stock.lot"].create({
-                    "name": lot_name,
-                    "product_id": product.id,
-                    "company_id": company.id,
-                })
-            env["stock.quant"]._update_available_quantity(
-                product, stock_location, qty, lot_id=lot or None
-            )
-            OPENING_STOCK[code] = OPENING_STOCK.get(code, 0.0) + qty
-        return True
-
-    if not attempt("مخزون الخامات", make_component_stock):
-        log("   ! مخزون الخامات اتخطى")
-
-    # --- stock in the extra warehouses ------------------------------------
-    def make_branch_stock():
-        branches = env["stock.warehouse"].search(
-            [("company_id", "=", company.id), ("id", "!=", warehouse.id)], order="id"
-        )
-        if not branches:
-            return "no branch"
-        pairs = [
-            (branches[0], "MRP-FIN-TOM", 40.0, "FG-TOM-2026-001"),
-            (branches[-1], "MRP-FIN-MIX", 25.0, "FG-MIX-2026-001"),
-            (branches[-1], "MRP-RAW-TOM", 30.0, None),
-        ]
-        for branch, code, qty, lot_name in pairs:
-            product = products.get(code)
-            if not product:
-                continue
-            location = branch.lot_stock_id
-            if env["stock.quant"].search_count([
-                ("product_id", "=", product.id),
-                ("location_id", "=", location.id),
-                ("quantity", ">", 0),
-            ]):
-                continue
-            lot = False
-            if lot_name and product.tracking != "none":
-                lot = env["stock.lot"].create({
-                    "name": lot_name,
-                    "product_id": product.id,
-                    "company_id": company.id,
-                })
-            env["stock.quant"]._update_available_quantity(
-                product, location, qty, lot_id=lot or None
-            )
-            OPENING_STOCK[code] = OPENING_STOCK.get(code, 0.0) + qty
-        return True
-
-    attempt("مخزون الفروع", make_branch_stock)
-
-    # --- manufacturing orders --------------------------------------------
-    if env["mrp.production"].search_count([("origin", "=", MRP_MARK)]):
-        log("   أوامر التصنيع موجودة قبل كده - اتخطت")
-    else:
-        def make_orders():
-            made = env["mrp.production"]
-            for code, bom_code, qty, wanted_state in MRP_MO_PLAN:
-                product = products.get(code)
-                bom = boms.get(bom_code)
-                if not product or not bom or not mrp_type:
-                    continue
-                mo = env["mrp.production"].create({
-                    "product_id": product.id,
-                    "bom_id": bom.id,
-                    "product_qty": qty,
-                    "product_uom_id": product.uom_id.id,
-                    "picking_type_id": mrp_type.id,
-                    "location_src_id": stock_location.id,
-                    "location_dest_id": stock_location.id,
-                    "date_start": when(ago(random.randint(0, 12)), 8),
-                    "origin": MRP_MARK,
-                    "user_id": env.uid,
-                })
-                if wanted_state == "draft":
-                    made |= mo
-                    continue
-                mo.action_confirm()
-                mo.action_assign()
-                if wanted_state == "progress":
-                    mo.qty_producing = qty * 0.4
-                    for move in mo.move_raw_ids:
-                        move.quantity = move.product_uom_qty * 0.4
-                        move.picked = True
-                elif wanted_state == "done":
-                    lot = env["stock.lot"].create({
-                        "name": "FG-TOM-%s" % mo.name.replace("/", "-"),
-                        "product_id": product.id,
-                        "company_id": company.id,
-                    })
-                    mo.lot_producing_ids = [(6, 0, lot.ids)]
-                    mo.qty_producing = qty
-                    for move in mo.move_raw_ids:
-                        move.quantity = move.product_uom_qty
-                        move.picked = True
-                    for move in mo.move_finished_ids:
-                        move.quantity = qty
-                        if move.move_line_ids:
-                            move.move_line_ids.write({"lot_id": lot.id})
-                        else:
-                            move.move_line_ids = [(0, 0, {
-                                "lot_id": lot.id,
-                                "quantity": qty,
-                                "location_id": stock_location.id,
-                                "location_dest_id": stock_location.id,
-                            })]
-                    result = mo.button_mark_done()
-                    if isinstance(result, dict) and result.get("res_model"):
-                        log("   ! أمر %s رجع معالج %s" % (mo.name, result["res_model"]))
-                made |= mo
-            return made
-
-        orders = attempt("أوامر التصنيع", make_orders, env["mrp.production"])
-        if orders:
-            log("   %d أمر تصنيع" % len(orders))
-
-    states = {}
-    for mo in env["mrp.production"].search([("origin", "=", MRP_MARK)]):
-        states[mo.state] = states.get(mo.state, 0) + 1
-    log("   الحالات: %s" % ", ".join("%s=%d" % item for item in sorted(states.items())))
-
-
-# --------------------------------------------------------------------------
-# 14) HR: departments, jobs, employees, wages, leaves, attendance
-# --------------------------------------------------------------------------
-def fill_hr(company):
-    if "hr.employee" not in env:
-        log("14) موديول الموظفين (hr) مش متثبت على الداتابيز دي - اتخطت داتا HR")
-        return
-    log("14) داتا الموارد البشرية...")
-
-    departments = {}
-    for name in ("الإنتاج", "الجودة", "المشتريات", "المبيعات"):
-        department = env["hr.department"].search(
-            [("name", "=", name), ("company_id", "=", company.id)], limit=1
-        )
-        if not department:
-            department = attempt("قسم %s" % name, lambda name=name: env["hr.department"].create({
-                "name": name, "company_id": company.id,
-            }))
-        if department:
-            departments[name] = department
-
-    jobs = {}
-    job_specs = [
-        ("مشرف إنتاج", "الإنتاج"), ("فني تعبئة", "الإنتاج"),
-        ("أخصائي جودة", "الجودة"), ("مسؤول مشتريات", "المشتريات"),
-        ("مندوب مبيعات", "المبيعات"), ("محاسب", "المبيعات"),
-    ]
-    for name, department_name in job_specs:
-        job = env["hr.job"].search(
-            [("name", "=", name), ("company_id", "=", company.id)], limit=1
-        )
-        if not job:
-            department = departments.get(department_name)
-            job = attempt("وظيفة %s" % name, lambda name=name, department=department: env["hr.job"].create({
-                "name": name,
-                "department_id": department.id if department else False,
-                "company_id": company.id,
-            }))
-        if job:
-            jobs[name] = job
-    log("   %d قسم / %d وظيفة" % (len(departments), len(jobs)))
-
-    employees = env["hr.employee"].search([("identification_id", "=like", HR_MARK + "-%")])
-    if not employees:
-        employee_specs = [
-            ("مشرف إنتاج", "الإنتاج", 18500.0, 0),
-            ("فني تعبئة", "الإنتاج", 9500.0, 0),
-            ("فني تعبئة", "الإنتاج", 9200.0, 0),
-            ("أخصائي جودة", "الجودة", 14000.0, 0),
-            ("مسؤول مشتريات", "المشتريات", 16000.0, 0),
-            ("محاسب", "المبيعات", 13500.0, 0),
-        ]
-        created = env["hr.employee"]
-        for index, (job_name, department_name, wage, manager_index) in enumerate(employee_specs):
-            def create_employee(index=index, job_name=job_name, department_name=department_name,
-                                wage=wage, manager_index=manager_index):
-                department = departments.get(department_name)
-                job = jobs.get(job_name)
-                employee = env["hr.employee"].create({
-                    "name": arabic_person(),
-                    "work_email": "emp%02d@nile-seeds.com.eg" % (index + 1),
-                    "work_phone": fake.phone_number(),
-                    "mobile_phone": fake.phone_number(),
-                    "department_id": department.id if department else False,
-                    "job_id": job.id if job else False,
-                    "identification_id": "%s-%02d" % (HR_MARK, index + 1),
-                    "company_id": company.id,
-                })
-                start = ago(random.randint(120, 900))
-                if "hr.version" in env and employee.version_id:
-                    employee.version_id.write({
-                        "wage": wage,
-                        "contract_date_start": start,
-                        "date_version": start,
-                    })
-                elif "hr.contract" in env:
-                    env["hr.contract"].create({
-                        "name": "عقد - %s" % employee.name,
-                        "employee_id": employee.id,
-                        "wage": wage,
-                        "date_start": start,
-                        "state": "open",
-                    })
-                return employee
-
-            employee = attempt("موظف %s" % job_name, create_employee)
-            if employee:
-                created |= employee
-        # a manager on two of them
-        if len(created) >= 3:
-            def set_managers():
-                created[1].parent_id = created[0].id
-                created[2].parent_id = created[0].id
-                return True
-
-            attempt("مدير مباشر", set_managers)
-        employees = created
-    log("   %d موظف" % len(employees))
-
-    if employees and "hr.leave" in env:
-        existing = env["hr.leave"].search_count([("employee_id", "in", employees.ids)])
-        if not existing:
-            def make_leaves():
-                leave_type = env["hr.leave.type"].search(
-                    [("requires_allocation", "=", False)], limit=1
-                ) or env["hr.leave.type"].search([], limit=1)
-                if not leave_type:
-                    return "no leave type"
-                plan = [
-                    (employees[0], ago(21), ago(19), "validate"),
-                    (employees[1], ago(14), ago(13), "validate"),
-                    (employees[3], TODAY + timedelta(days=6), TODAY + timedelta(days=8), "confirm"),
-                ]
-                for employee, start, end, wanted in plan:
-                    try:
-                        with env.cr.savepoint():
-                            leave = env["hr.leave"].create({
-                                "employee_id": employee.id,
-                                "holiday_status_id": leave_type.id,
-                                "request_date_from": start,
-                                "request_date_to": end,
-                                "name": "إجازة - %s" % employee.name,
-                            })
-                            if wanted == "validate":
-                                try:
-                                    leave.action_approve()
-                                except Exception:
-                                    pass
-                                if leave.state not in ("validate",):
-                                    leave.write({"state": "validate"})
-                    except Exception as error:
-                        log("   ! إجازة اتخطت: %s" % error)
-                return True
-
-            attempt("الإجازات", make_leaves)
-        log("   إجازات: %d" % env["hr.leave"].search_count([("employee_id", "in", employees.ids)]))
-
-    if employees and "hr.attendance" in env:
-        existing = env["hr.attendance"].search_count([("employee_id", "in", employees.ids)])
-        if not existing:
-            def make_attendance():
-                made = 0
-                for offset in range(7):
-                    day = ago(offset)
-                    if day.weekday() in (4, 5):  # الجمعة والسبت
-                        continue
-                    for employee in employees[:4]:
-                        env["hr.attendance"].create({
-                            "employee_id": employee.id,
-                            "check_in": when(day, 8),
-                            "check_out": when(day, 16),
-                        })
-                        made += 1
-                return made
-
-            made = attempt("الحضور", make_attendance, 0)
-            log("   %s سجل حضور" % made)
-
-
-# --------------------------------------------------------------------------
-# 15) accounting adjustments
-# --------------------------------------------------------------------------
-def fill_accounting_adjustments(company):
-    if "account.move" not in env or "account.journal" not in env:
-        log("15) مفيش محاسبة على الداتابيز دي - اتخطت قيود التسوية")
-        return
-    if env["account.move"].search_count([("ref", "=", ACC_MARK)]):
-        log("15) قيود التسوية موجودة قبل كده - اتخطت")
-        return
-    log("15) قيود محاسبية (افتتاحي + تسوية)...")
-    journal = env["account.journal"].search(
-        [("type", "=", "general"), ("company_id", "=", company.id)], limit=1
-    )
-    if not journal:
-        log("   ! مفيش قيد يومية عامة - اتخطى")
-        return
-
-    def account_of(*kinds):
-        for kind in kinds:
-            account = env["account.account"].search(
-                [("account_type", "=", kind), ("company_ids", "in", [company.id])], limit=1
-            ) or env["account.account"].search([("account_type", "=", kind)], limit=1)
-            if account:
-                return account
-        return env["account.account"]
-
-    asset = account_of("asset_current")
-    equity = account_of("equity", "equity_unaffected")
-    expense = account_of("expense") or account_of("expense_direct_cost")
-    liability = account_of("liability_current")
-    if not (asset and equity and expense and liability):
-        log("   ! حسابات ناقصة - اتخطت القيود")
-        return
-
-    entries = [
-        ("قيد افتتاحي - أرصدة أول المدة", ago(88), [(asset, 250000.0, 0.0), (equity, 0.0, 250000.0)]),
-        ("تسوية إيجار المخزن ومرافق الشهر", ago(35), [(expense, 45000.0, 0.0), (liability, 0.0, 45000.0)]),
-    ]
-
-    def make_entries():
-        for label, day, lines in entries:
-            move = env["account.move"].create({
-                "move_type": "entry",
-                "journal_id": journal.id,
-                "date": day,
-                "ref": ACC_MARK,
-                "line_ids": [
-                    (0, 0, {
-                        "name": label,
-                        "account_id": account.id,
-                        "debit": debit,
-                        "credit": credit,
-                    })
-                    for account, debit, credit in lines
-                ],
-            })
-            move.action_post()
-        return True
-
-    if attempt("قيود التسوية", make_entries):
-        log("   %d قيد مرحل" % env["account.move"].search_count([("ref", "=", ACC_MARK)]))
-
-
-# --------------------------------------------------------------------------
-# 16) inventory adjustments (physical count)
-# --------------------------------------------------------------------------
-def fill_inventory_adjustments(company):
-    if "stock.quant" not in env or "stock.warehouse" not in env:
-        log("16) مفيش مخازن - اتخطت تسويات الجرد")
-        return
-    if env["stock.move"].search_count([("reference", "=like", INV_MARK + "%")]):
-        log("16) تسويات الجرد موجودة قبل كده - اتخطت")
-        return
-    log("16) تسويات جرد فعلي...")
-    warehouse = env["stock.warehouse"].search(
-        [("company_id", "=", company.id)], order="id", limit=1
-    )
-    if not warehouse:
-        return
-    location = warehouse.lot_stock_id
-    plans = [
-        ("KPD-002", 12.0, "زيادة جرد فعلي - فرق عد"),
-        ("KPD-005", -5.0, "عجز جرد فعلي - تلف"),
-    ]
-
-    def make_adjustments():
-        done = 0
-        for sku, delta, reason in plans:
-            product = env["product.product"].search([("default_code", "=", sku)], limit=1)
-            if not product:
-                continue
-            on_hand = sum(env["stock.quant"].search([
-                ("product_id", "=", product.id),
-                ("location_id", "=", location.id),
-            ]).mapped("quantity"))
-            quant = env["stock.quant"].with_context(inventory_mode=True).create({
-                "product_id": product.id,
-                "location_id": location.id,
-                "inventory_quantity": on_hand + delta,
-                "inventory_quantity_set": True,
-            })
-            quant.action_apply_inventory()
-            move = env["stock.move"].search(
-                [("product_id", "=", product.id), ("state", "=", "done")],
-                order="id desc", limit=1,
-            )
-            if move:
-                move.write({"reference": "%s - %s" % (INV_MARK, reason)})
-            done += 1
-        return done
-
-    done = attempt("تسويات الجرد", make_adjustments, 0)
-    log("   %s تسوية" % done)
-
-
-# --------------------------------------------------------------------------
-# 17) a deliberate mix of paid / partially paid / open documents
-# --------------------------------------------------------------------------
-def fill_payment_mix(company, invoices, bills, bank_journal):
-    if not bank_journal or not invoices:
-        log("17) مفيش فواتير أو بنك - اتخطى خلط حالات السداد")
-        return
-    log("17) خلط حالات السداد (مدفوع / مدفوع جزئي / مفتوح)...")
-
-    def pay(document, ratio):
-        amount = round(document.amount_residual * ratio, 2)
-        if amount <= 0:
-            return False
-        wizard = env["account.payment.register"].with_context(
-            active_model="account.move", active_ids=document.ids
-        ).create({
-            "payment_date": min(
-                TODAY, (document.invoice_date or TODAY) + timedelta(days=6)
-            ),
-            "amount": amount,
-            "journal_id": bank_journal.id,
-        })
-        wizard.action_create_payments()
-        return True
-
-    def fill_mix(documents, paid_target, partial_target, label):
-        paid = documents.filtered(lambda m: m.amount_residual <= 0.01)
-        partial = documents.filtered(
-            lambda m: m.amount_residual > 0.01 and m.payment_state == "partial"
-        )
-        open_ones = documents.filtered(lambda m: m.payment_state == "not_paid")
-        made = 0
-        for document in open_ones:
-            if len(paid) >= paid_target:
-                break
-            if attempt("%s - سداد كامل" % label, lambda d=document: pay(d, 1.0)):
-                made += 1
-        remaining = documents.filtered(
-            lambda m: m.amount_residual > 0.01 and m.payment_state == "not_paid"
-        )
-        for document in remaining:
-            if len(partial) >= partial_target:
-                break
-            if attempt("%s - سداد جزئي" % label, lambda d=document: pay(d, 0.45)):
-                made += 1
-        return made
-
-    attempt("سداد فواتير العملاء", lambda: fill_mix(invoices, 6, 5, "عميل"))
-    if bills:
-        attempt("سداد فواتير الموردين", lambda: fill_mix(bills, 3, 2, "مورد"))
-
-    states = {}
-    for invoice in invoices:
-        key = "مدفوع" if invoice.amount_residual <= 0.01 else (
-            "مدفوع جزئي" if invoice.payment_state == "partial" else "مفتوح"
-        )
-        states[key] = states.get(key, 0) + 1
-    log("   فواتير العملاء: %s" % " / ".join("%s=%d" % item for item in sorted(states.items())))
-
-
-# --------------------------------------------------------------------------
-# 18) real stock documents: receipts and deliveries, dated over the weeks
-# --------------------------------------------------------------------------
-def fill_stock_documents(company, vendors, customers, sale_taxes, purchase_taxes):
-    if "stock.picking" not in env or "stock.warehouse" not in env:
-        log("18) مفيش مخازن - اتخطت حركات المخزن")
-        return
-    if env["stock.picking"].search_count([("origin", "=", STK_MARK)]):
-        log("18) حركات المخزن موجودة قبل كده - اتخطت")
-        return
-    log("18) إذون استلام وتسليم...")
-    warehouses = env["stock.warehouse"].search([("company_id", "=", company.id)], order="id")
-    if not warehouses:
-        return
-    main = warehouses[0]
-
-    def picking_type(warehouse, code):
-        return env["stock.picking.type"].search(
-            [("code", "=", code), ("warehouse_id", "=", warehouse.id)], limit=1
-        )
-
-    def create_picking(warehouse, code, partner, lines, day, partial=False):
-        ptype = picking_type(warehouse, code)
-        if not ptype:
-            return False
-        if code == "incoming":
-            location_id = env.ref("stock.stock_location_suppliers").id
-            location_dest_id = warehouse.lot_stock_id.id
-        else:
-            location_id = warehouse.lot_stock_id.id
-            location_dest_id = env.ref("stock.stock_location_customers").id
-        picking = env["stock.picking"].create({
-            "picking_type_id": ptype.id,
-            "partner_id": partner.id if partner else False,
-            "location_id": location_id,
-            "location_dest_id": location_dest_id,
-            "scheduled_date": when(day, 9),
-            "origin": STK_MARK,
-            "move_ids": [
-                (0, 0, {
-                    "product_id": product.id,
-                    "product_uom_qty": qty,
-                    "product_uom": product.uom_id.id,
-                    "location_id": location_id,
-                    "location_dest_id": location_dest_id,
-                })
-                for product, qty in lines
-            ],
-        })
-        picking.action_confirm()
-        picking.action_assign()
-        for move in picking.move_ids:
-            wanted = move.product_uom_qty
-            if partial and move == picking.move_ids[0]:
-                wanted = round(wanted * 0.6, 2)
-            move.quantity = wanted
-            move.picked = True
-            if move.product_id.tracking != "none":
-                lot = env["stock.lot"].create({
-                    "name": "%s-%s" % (
-                        "LOT" if code == "incoming" else "DLV",
-                        "%s-%s" % (picking.name.replace("/", "-"), move.id),
-                    ),
-                    "product_id": move.product_id.id,
-                    "company_id": company.id,
-                })
-                if move.move_line_ids:
-                    move.move_line_ids.write({"lot_id": lot.id, "quantity": wanted})
-                else:
-                    move.move_line_ids = [(0, 0, {
-                        "lot_id": lot.id,
-                        "quantity": wanted,
-                        "location_id": move.location_id.id,
-                        "location_dest_id": move.location_dest_id.id,
-                    })]
-        result = picking.with_context(
-            skip_backorder=True, cancel_backorder=partial, skip_sms=True
-        ).button_validate()
-        if picking.state != "done":
-            # a confirmation wizard came back instead of a direct validation
-            if isinstance(result, dict) and result.get("res_model") in env:
-                model = result["res_model"]
-                try:
-                    wizard = env[model].with_context(
-                        (result.get("context") or {})
-                    ).create({"pick_ids": [(6, 0, picking.ids)]})
-                    for method in ("process_cancel_backorder", "process"):
-                        if hasattr(wizard, method):
-                            getattr(wizard, method)()
-                            break
-                except Exception as error:
-                    log("   ! معالج %s فشل: %s" % (model, error))
-        if picking.state != "done":
-            picking._action_done()
-        attempt("تاريخ المستند", lambda: picking.write({"date_done": when(day, 11)}))
-        return picking
-
-    def find_product(code):
-        return env["product.product"].search([("default_code", "=", code)], limit=1)
-
-    raw_tom = find_product("MRP-RAW-TOM")
-    semi = find_product("MRP-SEMI-MIX")
-    bags = find_product("MRP-RAW-BAG")
-    fin_tom = find_product("MRP-FIN-TOM")
-    fin_mix = find_product("MRP-FIN-MIX")
-    kpi_product = env["product.product"].search(
-        [("default_code", "=like", "KPD-%")], limit=1
-    )
-
-    def make_documents():
-        made = 0
-        receipts = [
-            (main, ago(26), [(raw_tom, 60.0), (bags, 2000.0)]),
-            (warehouses[1] if len(warehouses) > 1 else main, ago(18), [(semi, 20.0)]),
-            (main, ago(9), [(raw_tom, 40.0)]),
-        ]
-        for warehouse, day, lines in receipts:
-            lines = [(product, qty) for product, qty in lines if product]
-            if not lines:
-                continue
-            if create_picking(warehouse, "incoming", pick(vendors), lines, day):
-                made += 1
-        deliveries = [
-            (main, ago(12), [(fin_tom, 30.0)], False),
-            (warehouses[1] if len(warehouses) > 1 else main, ago(6), [(fin_mix, 4.0)], True),
-            (warehouses[-1], ago(3), [(kpi_product, 8.0)] if kpi_product else [], False),
-        ]
-        for warehouse, day, lines, partial in deliveries:
-            lines = [(product, qty) for product, qty in lines if product]
-            if not lines:
-                continue
-            if create_picking(warehouse, "outgoing", pick(customers), lines, day, partial):
-                made += 1
-        return made
-
-    made = attempt("حركات المخزن", make_documents, 0)
-    done = env["stock.picking"].search_count([
-        ("origin", "=", STK_MARK), ("state", "=", "done"),
-    ])
-    log("   %s مستند (%s مرحل)" % (made, done))
-
-
-# --------------------------------------------------------------------------
-# 19) summary + sanity checks
-# --------------------------------------------------------------------------
-def print_summary(company):
-    log("")
-    log("=" * 60)
-    log("ملخص اللي اتعمل:")
-
-    if "mrp.production" in env:
-        boms = env["mrp.bom"].search([("code", "=like", MRP_MARK + "%")])
-        mos = env["mrp.production"].search([("origin", "=", MRP_MARK)])
-        components = env["product.product"].search_count(
-            [("default_code", "=like", "MRP-RAW-%")]
-        )
-        log("   التصنيع: %d خامة، %d BoM، %d أمر تصنيع" % (components, len(boms), len(mos)))
-        for state in ("draft", "confirmed", "progress", "to_close", "done"):
-            count = len(mos.filtered(lambda m: m.state == state))
-            if count:
-                log("      %s = %d" % (state, count))
-
-        # BoM cost vs product cost
-        fin_tom = env["product.product"].search([("default_code", "=", "MRP-FIN-TOM")], limit=1)
-        bom = boms.filtered(lambda b: b.code == "MRPDEMO-BOM-TOM")[:1]
-        if fin_tom and bom:
-            bom_cost = sum(
-                line.product_qty * line.product_id.standard_price
-                for line in bom.bom_line_ids
-            )
-            log("   تكلفة مكونات BoM عبوة الطماطم = %.2f %s | التكلفة المسجلة للمنتج = %.2f" % (
-                bom_cost, company.currency_id.name, fin_tom.standard_price
-            ))
-
-        # stock reconciliation: opening + receipts - deliveries = on hand
-        if "stock.quant" in env:
-            codes = sorted(OPENING_STOCK) or [
-                "MRP-RAW-TOM", "MRP-RAW-CUC", "MRP-RAW-BAG", "MRP-RAW-BOX",
-                "MRP-RAW-LBL", "MRP-SEMI-MIX", "MRP-FIN-TOM", "MRP-FIN-MIX",
-            ]
-            for code in codes:
-                product = env["product.product"].search([("default_code", "=", code)], limit=1)
-                if not product:
-                    continue
-                moves = env["stock.move"].search([
-                    ("product_id", "=", product.id), ("state", "=", "done"),
-                ])
-                incoming = sum(
-                    m.quantity for m in moves if m.location_dest_id.usage == "internal"
-                )
-                outgoing = sum(
-                    m.quantity for m in moves
-                    if m.location_id.usage == "internal" and m.location_dest_id.usage != "internal"
-                )
-                on_hand = sum(env["stock.quant"].search([
-                    ("product_id", "=", product.id),
-                    ("location_id.usage", "=", "internal"),
-                ]).mapped("quantity"))
-                opening = OPENING_STOCK.get(code, on_hand - incoming + outgoing)
-                expected = opening + incoming - outgoing
-                log("   مخزون %s: موجود %.2f | متوقع %.2f (افتتاحي %.2f + داخل %.2f - خارج %.2f)" % (
-                    code, on_hand, expected, opening, incoming, outgoing
-                ))
-
-    if "hr.employee" in env:
-        employees = env["hr.employee"].search_count(
-            [("identification_id", "=like", HR_MARK + "-%")]
-        )
-        leaves = env["hr.leave"].search_count([]) if "hr.leave" in env else 0
-        attendance = env["hr.attendance"].search_count([]) if "hr.attendance" in env else 0
-        log("   HR: %d موظف، %d إجازة، %d سجل حضور" % (employees, leaves, attendance))
-
-    if "account.move" in env:
-        entries = env["account.move"].search_count([("ref", "=", ACC_MARK)])
-        invoices = env["account.move"].search([("move_type", "=", "out_invoice"), ("state", "=", "posted")])
-        bills = env["account.move"].search([("move_type", "=", "in_invoice"), ("state", "=", "posted")])
-        log("   المحاسبة: %d قيد تسوية، %d فاتورة عميل، %d فاتورة مورد" % (
-            entries, len(invoices), len(bills)
-        ))
-        # trial balance: debits must equal credits
-        total_debit = total_credit = 0.0
-        for line in env["account.move.line"].search([("parent_state", "=", "posted")]):
-            total_debit += line.debit
-            total_credit += line.credit
-        log("   ميزان المراجعة: مدين %.2f | دائن %.2f | الفرق %.2f" % (
-            total_debit, total_credit, round(total_debit - total_credit, 2)
-        ))
-        if "sale.order" in env:
-            sales = sum(env["sale.order"].search([("state", "=", "sale")]).mapped("amount_untaxed"))
-            invoiced = sum(invoices.mapped("amount_untaxed"))
-            from_orders = env["account.move"].search_count([
-                ("move_type", "=", "out_invoice"),
-                ("state", "=", "posted"),
-                ("invoice_origin", "!=", False),
-            ])
-            log("   أوامر بيع مؤكدة %.2f | فواتير مرحلة %.2f (منها %d فاتورة متولدة من أمر بيع)" % (
-                sales, invoiced, from_orders
-            ))
-
-    if "stock.picking" in env:
-        pickings = env["stock.picking"].search([("origin", "=", STK_MARK)])
-        log("   مستندات المخزن: %d (%d مرحل) في %d مخزن" % (
-            len(pickings),
-            len(pickings.filtered(lambda p: p.state == "done")),
-            env["stock.warehouse"].search_count([("company_id", "=", company.id)]),
-        ))
-    log("=" * 60)
+    env.cr.commit()
+    log("تم الحفظ (commit).")
 
 
 fill()
