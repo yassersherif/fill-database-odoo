@@ -34,6 +34,8 @@ What it fills, in order:
 11. fleet: vehicle brands and models, vehicles with drivers, insurance and
     leasing contracts, service log entries and odometer readings
 12. accounting: two manual adjustment entries so the ledger is not empty
+13. CRM: leads and opportunities over the default pipeline stages, with
+    salespeople, expected revenue, priorities and scheduled activities
 
 Everything is Egyptian on purpose: EGP, 14% VAT, Arabic names, Egyptian cities
 and phone numbers, prices and wages that make sense together.
@@ -64,6 +66,7 @@ RET_MARK = "DEMO-RET"
 ACC_MARK = "DEMO-ACC"
 BOM_MARK = "DEMO-BOM"
 FLEET_MARK = "DEMO-FLEET"
+CRM_MARK = "DEMO-CRM"
 
 SKIPPED = []
 STATS = {}
@@ -1912,6 +1915,241 @@ def fill_fleet(company, employees, vendors):
 
 
 # --------------------------------------------------------------------------
+# 14) CRM: leads, opportunities and activities
+# --------------------------------------------------------------------------
+# key, kind, title, company, contact, city, expected revenue, priority, stage,
+# opened (days ago), state, deadline (days from today), activity (kind, days),
+# quiet days (last stage update), customer index (-1 = a new prospect company)
+CRM_PLAN = [
+    ("01", "lead", "طلب عرض سعر تقاوي طماطم هجين", "شركة الدلتا للاستثمار الزراعي",
+     "مصطفى النجار", "طنطا", 145000.0, "2", "new", 2, "open", 20, ("call", 2), None, None),
+    ("02", "lead", "استفسار عن أسعار تقاوي الخيار", "مؤسسة الصفا للتجارة والتوريدات",
+     "هبة الغزالي", "المنصورة", 92000.0, "1", "new", 6, "open", 15, None, 9, None),
+    ("03", "lead", "تجهيز صوب زراعية ببذور معتمدة", "شركة الوادي للتنمية الزراعية",
+     "كريم بدوي", "الإسكندرية", 260000.0, "2", "new", 1, "open", 30, ("meeting", 3), None, None),
+    ("04", "opportunity", "توريد تقاوي طماطم لموسم الشتاء", "",
+     "سامح الشامي", "الجيزة", 780000.0, "3", "qualified", 12, "open", 40, ("call", 1), None, 0),
+    ("05", "opportunity", "عرض سعر بذور فلفل هجين", "شركة النخيل للاستثمار الزراعي",
+     "منى الجندي", "الفيوم", 410000.0, "2", "qualified", 18, "open", 35, None, 11, None),
+    ("06", "opportunity", "اتفاقية توريد سنوية للتقاوي", "",
+     "رضا الفقي", "المنيا", 1250000.0, "3", "qualified", 25, "open", 60, None, 16, 3),
+    ("07", "opportunity", "مناقصة وزارة الزراعة - تقاوي معتمدة", "شركة الأمل للتوريدات الزراعية",
+     "إبراهيم الطحاوي", "القاهرة", 2400000.0, "3", "proposition", 9, "open", 12, ("meeting", 2), None, None),
+    ("08", "opportunity", "توريد عبوات تعبئة 24 عبوة", "",
+     "شيماء العشري", "بنها", 310000.0, "2", "proposition", 14, "open", 21, None, None, 5),
+    ("09", "opportunity", "عقد تصدير بذور إلى السودان", "شركة سيناء للتعبئة والتغليف",
+     "يوسف مرسي", "دمياط", 1650000.0, "3", "proposition", 21, "open", 28, None, 13, None),
+    ("10", "opportunity", "توريد تقاوي طماطم 200 كجم", "",
+     "خالد الشرقاوي", "المحلة الكبرى", 640000.0, "2", "proposition", 40, "won", 0, None, None, 1),
+    ("11", "opportunity", "بذور خيار لمشروع صوب", "شركة البركة للتنمية الزراعية",
+     "نورهان عبد العاطي", "أسيوط", 275000.0, "1", "proposition", 55, "won", 0, None, None, None),
+    ("12", "opportunity", "توريد بيتموس ومستلزمات مشاتل", "",
+     "وليد سليمان", "الزقازيق", 480000.0, "2", "proposition", 33, "won", 0, None, None, 7),
+    ("13", "opportunity", "طلب عرض سعر تقاوي بطيخ", "شركة حورس للتجارة والتوريدات",
+     "طارق الشرقاوي", "دمنهور", 190000.0, "1", "proposition", 30, "lost", 0, None, None, None),
+    ("14", "opportunity", "توريد تقاوي خيار لعميل حكومي", "شركة طيبة للاستثمار الزراعي",
+     "أسماء الشامي", "سوهاج", 520000.0, "0", "proposition", 45, "lost", 0, None, None, None),
+    ("15", "opportunity", "تجديد عقد توريد سنوي", "",
+     "عمر عبد الحميد", "كفر الشيخ", 380000.0, "1", "proposition", 50, "lost", 0, None, None, 9),
+]
+
+CRM_TAGS = ["مزارع كبيرة", "تصدير", "توزيع", "مناقصة حكومية"]
+
+CRM_LOST_REASONS = [
+    "السعر أعلى من المنافسين",
+    "العميل أجّل المشروع",
+    "اتعاقد مع مورد تاني",
+]
+
+
+def crm_stages():
+    """The pipeline stages as they are on this database: new, qualified, proposition, won."""
+    stages = env["crm.stage"].search([], order="sequence, id")
+    open_stages = stages.filtered(lambda stage: not stage.is_won)
+    won = stages.filtered(lambda stage: stage.is_won)[:1]
+    if not open_stages or not won:
+        return {}
+
+    def nth(index):
+        return open_stages[min(index, len(open_stages) - 1)]
+
+    return {
+        "new": nth(0),
+        "qualified": nth(1),
+        "proposition": nth(2),
+        "won": won,
+    }
+
+
+def crm_salespeople():
+    """The users that are already on the database, so the pipeline is spread over them."""
+    users = env["res.users"].search([
+        ("share", "=", False),
+        ("active", "=", True),
+        ("login", "!=", "__system__"),
+    ], order="id")
+    return users or env["res.users"].browse(env.uid)
+
+
+def ensure_crm_tags():
+    tags = []
+    for index, name in enumerate(CRM_TAGS):
+        tag = env["crm.tag"].search([("name", "=", name)], limit=1)
+        if not tag:
+            tag = attempt("وسم CRM %s" % name, lambda n=name, i=index: create("crm.tag", {
+                "name": n,
+                "color": i + 1,
+            }))
+        if tag:
+            tags.append(tag)
+    return tags
+
+
+def ensure_crm_lost_reasons():
+    reasons = {}
+    for name in CRM_LOST_REASONS:
+        reason = env["crm.lost.reason"].search([("name", "=", name)], limit=1)
+        if not reason:
+            reason = attempt("سبب خسارة %s" % name, lambda n=name: create("crm.lost.reason", {"name": n}))
+        if reason:
+            reasons[name] = reason
+    return reasons
+
+
+def crm_leads():
+    """Our own CRM records, archived ones (lost) included."""
+    if "crm.lead" not in env:
+        return env["res.company"].browse()
+    return env["crm.lead"].with_context(active_test=False).search([
+        ("description", "ilike", CRM_MARK),
+    ])
+
+
+def fill_crm(company, customers):
+    log("14) إدارة العملاء المحتملين (CRM)...")
+    if not need("crm.lead", "crm.stage", "res.users"):
+        return env["res.company"].browse()
+    stages = crm_stages()
+    if not stages:
+        skipped("مفيش مراحل CRM على الداتابيز دي")
+        return env["res.company"].browse()
+    salespeople = crm_salespeople()
+    tags = ensure_crm_tags()
+    reasons = ensure_crm_lost_reasons()
+    lost_reason = reasons.get(CRM_LOST_REASONS[0]) or env["crm.lost.reason"].search([], limit=1)
+    activity_xmlids = {}
+    for kind, xmlid in (("call", "mail.mail_activity_data_call"),
+                        ("meeting", "mail.mail_activity_data_meeting")):
+        if env.ref(xmlid, raise_if_not_found=False):
+            activity_xmlids[kind] = xmlid
+
+    for index, row in enumerate(CRM_PLAN):
+        (key, kind, title, company_name, contact, city, revenue, priority, stage_key,
+         opened, state, deadline, activity, quiet, customer_index) = row
+        marker = "%s-%s" % (CRM_MARK, key)
+        if env["crm.lead"].with_context(active_test=False).search_count([
+            ("description", "ilike", marker),
+        ]):
+            continue
+
+        partner = None
+        if customer_index is not None and customers:
+            partner = customers[customer_index % len(customers)]
+            company_name = partner.name
+        else:
+            partner = env["res.partner"].search([("ref", "=", marker)], limit=1)
+            if not partner:
+                partner = attempt("شركة محتملة %s" % company_name, lambda n=company_name, c=city, m=marker: create(
+                    "res.partner", {
+                        "name": n,
+                        "company_type": "company",
+                        "city": c,
+                        "country_id": company.country_id.id,
+                        "phone": eg_phone(),
+                        "email": "info@%s.%s" % (pick(LATIN_SLUGS), pick(COMPANY_MAIL_DOMAINS)),
+                        "ref": m,
+                    }))
+
+        values = {
+            "name": title,
+            "type": kind,
+            "partner_id": partner.id if partner else False,
+            "partner_name": company_name,
+            "contact_name": contact,
+            "email_from": "%s%d@%s" % (pick(LATIN_SLUGS), random.randint(11, 99), pick(EMAIL_DOMAINS)),
+            "phone": eg_phone(),
+            "city": city,
+            "country_id": company.country_id.id,
+            "expected_revenue": revenue,
+            "priority": priority,
+            "user_id": salespeople[index % len(salespeople)].id,
+            "date_deadline": TODAY + timedelta(days=deadline),
+            "description": "<p>%s</p><p>%s - %s</p>" % (marker, contact, company_name),
+        }
+        if tags:
+            picked = [tags[index % len(tags)]]
+            if len(tags) > 1:
+                picked.append(tags[(index + 1) % len(tags)])
+            values["tag_ids"] = [(6, 0, [tag.id for tag in picked])]
+
+        lead = attempt("فرصة %s" % title, lambda v=values: create("crm.lead", v))
+        if not lead:
+            continue
+
+        if stage_key in ("qualified", "proposition"):
+            attempt("مرحلة %s" % title, lambda l=lead, s=stages[stage_key]: l.write({"stage_id": s.id}))
+        if quiet:
+            # nothing happened on this one for a while: back-date the last stage move
+            attempt("آخر تحديث %s" % title, lambda l=lead, d=when(ago(quiet), 11): l.write({
+                "date_last_stage_update": d,
+            }))
+        if state == "won":
+            attempt("كسب %s" % title, lambda l=lead: l.action_set_won())
+            attempt("تاريخ الإغلاق %s" % title, lambda l=lead, d=when(ago(max(opened - 4, 1)), 15): l.write({
+                "date_closed": d,
+            }))
+        elif state == "lost":
+            attempt("خسارة %s" % title, lambda l=lead, r=lost_reason: l.action_set_lost(
+                lost_reason_id=r.id if r else False))
+            attempt("تاريخ الإغلاق %s" % title, lambda l=lead, d=when(ago(max(opened - 6, 1)), 15): l.write({
+                "date_closed": d,
+            }))
+        if activity and state == "open" and activity_xmlids:
+            activity_kind, activity_days = activity
+            xmlid = activity_xmlids.get(activity_kind)
+            if xmlid:
+                attempt("نشاط %s" % title, lambda l=lead, x=xmlid, days=activity_days: l.activity_schedule(
+                    act_type_xmlid=x,
+                    date_deadline=TODAY + timedelta(days=days),
+                    summary="متابعة %s" % contact,
+                    user_id=l.user_id.id or env.uid,
+                ))
+
+    leads = crm_leads()
+    by_stage = {}
+    for lead in leads:
+        by_stage[lead.stage_id.name] = by_stage.get(lead.stage_id.name, 0) + 1
+    open_leads = leads.filtered(lambda l: l.won_status == "pending")
+    quiet = open_leads.filtered(lambda l: l.date_last_stage_update and
+                                l.date_last_stage_update < when(ago(7), 0))
+    activities = env["mail.activity"].search([
+        ("res_model", "=", "crm.lead"),
+        ("res_id", "in", leads.ids),
+    ]) if "mail.activity" in env else []
+    log("   %d ليد/فرصة (%s)" % (
+        len(leads),
+        "، ".join("%s=%d" % (name, number) for name, number in sorted(by_stage.items())),
+    ))
+    log("   %d مكسب | %d خسارة | %d من غير نشاط من أكتر من أسبوع | %d نشاط مجدول" % (
+        len(leads.filtered(lambda l: l.won_status == "won")),
+        len(leads.filtered(lambda l: l.won_status == "lost")),
+        len(quiet),
+        len(activities),
+    ))
+    return leads
+
+
+# --------------------------------------------------------------------------
 # 11) summary
 # --------------------------------------------------------------------------
 def count(model, domain):
@@ -2026,6 +2264,19 @@ def print_summary(company):
             count("fleet.vehicle.odometer", [("vehicle_id", "in", vehicles.ids)]),
         ))
 
+    if "crm.lead" in env:
+        crm_records = crm_leads()
+        if crm_records:
+            open_records = crm_records.filtered(lambda l: l.won_status == "pending")
+            log("   CRM: %d ليد/فرصة (%d مفتوح) | %d مكسب | %d خسارة | %d نشاط مجدول | متوقع %.0f ج.م" % (
+                len(crm_records),
+                len(open_records),
+                len(crm_records.filtered(lambda l: l.won_status == "won")),
+                len(crm_records.filtered(lambda l: l.won_status == "lost")),
+                count("mail.activity", [("res_model", "=", "crm.lead"), ("res_id", "in", crm_records.ids)]),
+                sum(open_records.mapped("expected_revenue")),
+            ))
+
     if "stock.quant" in env:
         on_hand = env["stock.quant"].search([
             ("product_id.default_code", "in", ["FG-TOM", "FG-CUC", "FG-BOX", "RAW-TOM", "SEMI-TOM"]),
@@ -2101,6 +2352,8 @@ def fill():
 
     _employee_count, employees = fill_hr(company)
     fill_fleet(company, employees, vendors)
+
+    fill_crm(company, customers)
 
     print_summary(company)
     env.cr.commit()
